@@ -1,0 +1,27 @@
+{
+	"name": "tldraw-perso",
+	"private": true,
+	"version": "0.0.0",
+	"type": "module",
+	"scripts": {
+		"dev": "vite --host 0.0.0.0 --port 3000",
+		"build": "tsc && vite build",
+		"preview": "vite preview",
+		"lint": "tsc --noEmit"
+	},
+	"dependencies": {
+		"heic-to": "^1.5.2",
+		"perfect-freehand": "^1.2.3",
+		"react": "^19.2.1",
+		"react-dom": "^19.2.1",
+		"svgpath": "^2.6.0",
+		"tldraw": "^5.4.2"
+	},
+	"devDependencies": {
+		"@types/react": "^19.2.7",
+		"@types/react-dom": "^19.2.3",
+		"@vitejs/plugin-react": "^6.0.1",
+		"typescript": "^5.8.3",
+		"vite": "^8.0.16"
+	}
+}
