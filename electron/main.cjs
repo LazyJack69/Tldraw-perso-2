@@ -1,18 +1,51 @@
 const { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, shell } = require('electron')
 const crypto = require('node:crypto')
 const fs = require('node:fs/promises')
+const http = require('node:http')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
 
-const DIST_INDEX_PATH = path.resolve(__dirname, '../dist/index.html')
+const DIST_DIR = path.resolve(__dirname, '../dist')
+const DIST_INDEX_PATH = path.resolve(DIST_DIR, 'index.html')
 const DIST_INDEX_URL = pathToFileURL(DIST_INDEX_PATH).href
 const PRELOAD_PATH = path.resolve(__dirname, 'preload.cjs')
 
 const SESSION_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/
+const PREFERRED_LOCAL_PORT = 45817
+
+const MIME_TYPES = {
+	'.html': 'text/html; charset=utf-8',
+	'.js': 'text/javascript; charset=utf-8',
+	'.mjs': 'text/javascript; charset=utf-8',
+	'.css': 'text/css; charset=utf-8',
+	'.svg': 'image/svg+xml',
+	'.png': 'image/png',
+	'.jpg': 'image/jpeg',
+	'.jpeg': 'image/jpeg',
+	'.gif': 'image/gif',
+	'.webp': 'image/webp',
+	'.ico': 'image/x-icon',
+	'.json': 'application/json; charset=utf-8',
+	'.woff': 'font/woff',
+	'.woff2': 'font/woff2',
+	'.ttf': 'font/ttf',
+	'.wasm': 'application/wasm',
+	'.map': 'application/json; charset=utf-8',
+}
 
 // Tracks open windows and the exact file paths approved via native Open/Save dialogs per window
 const windows = new Set()
 const approvedFilePaths = new Map() // webContents.id -> Set<resolvedPath>
+let localServer = null
+let localServerOrigin = null
+
+process.on('uncaughtException', (error) => {
+	console.error('[Electron uncaughtException]', error)
+})
+
+process.on('unhandledRejection', (reason) => {
+	console.error('[Electron unhandledRejection]', reason)
+})
 
 function getDevServerUrl() {
 	const raw = process.env.VITE_DEV_SERVER_URL
@@ -39,6 +72,9 @@ function isTrustedAppUrl(rawUrl) {
 		if (DEV_SERVER_ORIGIN && parsed.origin === DEV_SERVER_ORIGIN) {
 			return true
 		}
+		if (localServerOrigin && parsed.origin === localServerOrigin) {
+			return true
+		}
 		if (parsed.protocol === 'file:') {
 			const cleanHref = `${parsed.origin}${parsed.pathname}`.toLowerCase()
 			return cleanHref === DIST_INDEX_URL.toLowerCase()
@@ -47,6 +83,110 @@ function isTrustedAppUrl(rawUrl) {
 		return false
 	}
 	return false
+}
+
+function listenOnLoopback(server, port) {
+	return new Promise((resolve, reject) => {
+		const onError = (err) => {
+			server.off('listening', onListening)
+			reject(err)
+		}
+		const onListening = () => {
+			server.off('error', onError)
+			resolve(server.address())
+		}
+		server.once('error', onError)
+		server.once('listening', onListening)
+		server.listen(port, '127.0.0.1')
+	})
+}
+
+async function startLocalStaticServer() {
+	if (localServer && localServerOrigin) return localServerOrigin
+
+	const server = http.createServer(async (req, res) => {
+		const method = (req.method || 'GET').toUpperCase()
+		if (method !== 'GET' && method !== 'HEAD') {
+			res.writeHead(405, { 'Content-Type': 'text/plain; charset=utf-8' })
+			res.end('Method Not Allowed')
+			return
+		}
+
+		let pathname = '/'
+		try {
+			const parsed = new URL(req.url || '/', 'http://127.0.0.1')
+			pathname = decodeURIComponent(parsed.pathname)
+		} catch {
+			res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' })
+			res.end('Bad Request')
+			return
+		}
+
+		const relative = pathname.replace(/^[/\\]+/, '')
+		let targetPath = relative ? path.resolve(DIST_DIR, relative) : DIST_INDEX_PATH
+
+		if (targetPath !== DIST_DIR && !targetPath.startsWith(DIST_DIR + path.sep)) {
+			res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' })
+			res.end('Forbidden')
+			return
+		}
+
+		let ext = path.extname(targetPath).toLowerCase()
+		try {
+			const stat = await fs.stat(targetPath)
+			if (stat.isDirectory()) {
+				targetPath = path.join(targetPath, 'index.html')
+				ext = '.html'
+			}
+		} catch {
+			// SPA fallback only for extensionless routes; return 404 for missing static assets
+			if (!ext) {
+				targetPath = DIST_INDEX_PATH
+				ext = '.html'
+			} else {
+				res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' })
+				res.end('Not Found')
+				return
+			}
+		}
+
+		try {
+			const data = await fs.readFile(targetPath)
+			const contentType = MIME_TYPES[ext] || 'application/octet-stream'
+			res.writeHead(200, {
+				'Content-Type': contentType,
+				'Content-Length': data.length,
+				'X-Content-Type-Options': 'nosniff',
+				'Cache-Control': ext === '.html' ? 'no-store' : 'public, max-age=3600',
+			})
+			if (method === 'HEAD') {
+				res.end()
+			} else {
+				res.end(data)
+			}
+		} catch {
+			res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' })
+			res.end('Not Found')
+		}
+	})
+
+	let address
+	try {
+		// Prefer a stable loopback port so localStorage autosave persists across restarts
+		address = await listenOnLoopback(server, PREFERRED_LOCAL_PORT)
+	} catch {
+		// Fall back to an OS-assigned dynamic port if the preferred port is already in use
+		address = await listenOnLoopback(server, 0)
+	}
+
+	if (!address || typeof address === 'string') {
+		server.close()
+		throw new Error('Unable to determine internal HTTP server port')
+	}
+
+	localServer = server
+	localServerOrigin = `http://127.0.0.1:${address.port}`
+	return localServerOrigin
 }
 
 function isSafeExternalUrl(rawUrl) {
@@ -168,12 +308,29 @@ function createWindow(sessionId = 'default', referenceWindow = null) {
 		}
 	})
 
+	// Surface renderer crashes, load failures, and error/warning console messages clearly
+	win.webContents.on('render-process-gone', (_event, details) => {
+		console.error('[Electron render-process-gone]', details)
+	})
+
+	win.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
+		if (!isMainFrame) return
+		console.error('[Electron did-fail-load]', { errorCode, errorDescription, validatedURL })
+	})
+
+	win.webContents.on('console-message', (_event, details) => {
+		if (!details || details.level < 2) return
+		const prefix = details.level >= 3 ? '[Renderer ERROR]' : '[Renderer WARN]'
+		const loc = details.sourceUrl ? ` (${details.sourceUrl}:${details.lineNumber})` : ''
+		console.error(`${prefix} ${details.message}${loc}`)
+	})
+
 	// Dev-friendly shortcuts (F12 / Ctrl+Shift+I) without exposing a full Windows menu bar
 	win.webContents.on('before-input-event', (event, input) => {
 		if (input.type !== 'keyDown') return
-		const isDevMode = Boolean(DEV_SERVER_ORIGIN) || !app.isPackaged
+		const allowDevTools = Boolean(DEV_SERVER_ORIGIN) || !app.isPackaged || process.env.TLDRAW_DEBUG === '1'
 		if (
-			isDevMode &&
+			allowDevTools &&
 			(input.key === 'F12' ||
 				((input.control || input.meta) && input.shift && input.key.toLowerCase() === 'i'))
 		) {
@@ -182,12 +339,13 @@ function createWindow(sessionId = 'default', referenceWindow = null) {
 		}
 	})
 
-	if (DEV_SERVER_ORIGIN) {
-		const devUrl = new URL(DEV_SERVER_ORIGIN)
+	const targetOrigin = DEV_SERVER_ORIGIN || localServerOrigin
+	if (targetOrigin) {
+		const appUrl = new URL(targetOrigin)
 		if (sessionId !== 'default') {
-			devUrl.searchParams.set('window', sessionId)
+			appUrl.searchParams.set('window', sessionId)
 		}
-		void win.loadURL(devUrl.toString())
+		void win.loadURL(appUrl.toString())
 	} else {
 		const query = sessionId !== 'default' ? { window: sessionId } : undefined
 		void win.loadFile(DIST_INDEX_PATH, { query })
@@ -295,7 +453,7 @@ ipcMain.handle('clipboard:write-text', (event, text) => {
 	return true
 })
 
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
 	// Keep canvas uncluttered on Windows/Linux (standard edit/clipboard shortcuts remain active)
 	if (process.platform === 'darwin') {
 		Menu.setApplicationMenu(
@@ -321,6 +479,14 @@ app.whenReady().then(() => {
 		Menu.setApplicationMenu(null)
 	}
 
+	if (!DEV_SERVER_ORIGIN) {
+		try {
+			await startLocalStaticServer()
+		} catch (error) {
+			console.error('[Electron] Failed to start internal HTTP server, falling back to file://', error)
+		}
+	}
+
 	createWindow('default')
 
 	app.on('activate', () => {
@@ -328,6 +494,14 @@ app.whenReady().then(() => {
 			createWindow('default')
 		}
 	})
+})
+
+app.on('will-quit', () => {
+	if (localServer) {
+		localServer.close()
+		localServer = null
+		localServerOrigin = null
+	}
 })
 
 app.on('window-all-closed', () => {

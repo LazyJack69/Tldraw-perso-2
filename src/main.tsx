@@ -1,9 +1,11 @@
 import React from 'react'
 import ReactDOM from 'react-dom/client'
 import App from './App.tsx'
+import { ErrorBoundary } from './ErrorBoundary.tsx'
 import './index.css'
 
-// Ignore benign Chromium ResizeObserver loop notifications emitted by tldraw's layout observers
+// Ignore benign Chromium ResizeObserver loop notifications emitted by tldraw's layout observers,
+// and log all other unhandled errors/rejections clearly for diagnostics.
 window.addEventListener(
 	'error',
 	(event) => {
@@ -13,13 +15,21 @@ window.addEventListener(
 		) {
 			event.stopImmediatePropagation()
 			event.preventDefault()
+			return
 		}
+		console.error('[Renderer Uncaught Error]', event.message, event.error ?? `${event.filename}:${event.lineno}:${event.colno}`)
 	},
 	true
 )
 
+window.addEventListener('unhandledrejection', (event) => {
+	console.error('[Renderer Unhandled Rejection]', event.reason)
+})
+
 ReactDOM.createRoot(document.getElementById('root') as HTMLElement).render(
 	<React.StrictMode>
-		<App />
+		<ErrorBoundary>
+			<App />
+		</ErrorBoundary>
 	</React.StrictMode>
 )

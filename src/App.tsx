@@ -560,11 +560,14 @@ function App() {
 	const lastCopiedSvgRef = useRef<string | null>(null)
 	const clipboardWriteFailedRef = useRef(false)
 
+	const rootContainerRef = useRef<HTMLDivElement>(null)
 	const [notice, setNotice] = useState('')
 	const [savedFileName, setSavedFileName] = useState<string | null>(null)
 	const [savedFeedback, setSavedFeedback] = useState(false)
 	const [isSaveAsOpen, setIsSaveAsOpen] = useState(false)
 	const [saveAsModalName, setSaveAsModalName] = useState('dessin')
+	const [licenseBlocked, setLicenseBlocked] = useState(false)
+	const tldrawLicenseKey = (import.meta.env.VITE_TLDRAW_LICENSE_KEY as string | undefined)?.trim() || undefined
 
 	// Identifiant unique de session pour isoler chaque fenêtre (autosave, fichier actif, localStorage)
 	const [windowSessionId] = useState<string>(() => getCurrentWindowSessionId())
@@ -598,6 +601,22 @@ function App() {
 		return () => {
 			if (savedTimerRef.current) clearTimeout(savedTimerRef.current)
 		}
+	}, [])
+
+	// Détecte le masquage silencieux de l'éditeur par tldraw (tl-license-expired après 5 s en production sans clé valide)
+	useEffect(() => {
+		const container = rootContainerRef.current
+		if (!container) return
+
+		const checkGate = () => {
+			const gated = container.querySelector('[data-testid="tl-license-expired"]') !== null
+			setLicenseBlocked(gated)
+		}
+		checkGate()
+
+		const observer = new MutationObserver(checkGate)
+		observer.observe(container, { childList: true, subtree: true })
+		return () => observer.disconnect()
 	}, [])
 
 	const triggerSavedFeedback = useCallback(() => {
@@ -1416,8 +1435,9 @@ function App() {
 	)
 
 	return (
-		<div style={{ position: 'fixed', inset: 0 }}>
+		<div ref={rootContainerRef} style={{ position: 'fixed', inset: 0 }}>
 			<Tldraw
+				licenseKey={tldrawLicenseKey}
 				snapshot={initialSnapshot}
 				shapeUtils={shapeUtils}
 				tools={tools}
@@ -1677,6 +1697,90 @@ function App() {
 					}}
 				>
 					{notice}
+				</div>
+			)}
+			{/* Diagnostic clair si tldraw masque le canvas après 5 s (clé de licence manquante ou expirée en production) */}
+			{licenseBlocked && (
+				<div
+					role="alert"
+					style={{
+						position: 'fixed',
+						inset: 0,
+						display: 'flex',
+						alignItems: 'center',
+						justifyContent: 'center',
+						padding: 24,
+						background: '#f8f9fa',
+						color: '#1d1d1d',
+						fontFamily: 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
+						zIndex: 2000,
+					}}
+				>
+					<div
+						style={{
+							width: '100%',
+							maxWidth: 560,
+							display: 'flex',
+							flexDirection: 'column',
+							gap: 12,
+							padding: 22,
+							borderRadius: 10,
+							background: '#ffffff',
+							border: '1px solid #e0e3e7',
+							boxShadow: '0 8px 30px rgba(0, 0, 0, 0.08)',
+						}}
+					>
+						<h1 style={{ margin: 0, fontSize: 18, fontWeight: 700, color: '#c92a2a' }}>
+							Canvas hidden: tldraw license key required
+						</h1>
+						<p style={{ margin: 0, fontSize: 13, lineHeight: 1.55, color: '#343a40' }}>
+							In packaged production builds (<code>file://</code>), tldraw hides the editor 5 seconds after
+							startup if no valid license key is provided (<code>tl-license-expired</code>).
+						</p>
+						<div
+							style={{
+								padding: 12,
+								borderRadius: 6,
+								background: '#f1f3f5',
+								border: '1px solid #dee2e6',
+								fontSize: 12,
+								lineHeight: 1.5,
+							}}
+						>
+							<div><strong>Fix for packaged builds:</strong></div>
+							<div>
+								1. Copy <code>.env.example</code> to <code>.env</code> and set{' '}
+								<code>VITE_TLDRAW_LICENSE_KEY=&lt;your-key&gt;</code>.
+							</div>
+							<div>
+								2. Rebuild with <code>npm run electron:build</code>.
+							</div>
+							<div style={{ marginTop: 6, opacity: 0.78 }}>
+								For local development without a key, run <code>npm run electron:dev</code>.
+							</div>
+						</div>
+						<p style={{ margin: 0, fontSize: 12, color: '#6c757d' }}>
+							Any autosaved work remains preserved in this window&apos;s local storage.
+						</p>
+						<div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
+							<button
+								type="button"
+								onClick={() => window.location.reload()}
+								style={{
+									padding: '7px 14px',
+									fontSize: 12,
+									fontWeight: 600,
+									borderRadius: 6,
+									border: 'none',
+									background: '#2f80ed',
+									color: '#ffffff',
+									cursor: 'pointer',
+								}}
+							>
+								Reload
+							</button>
+						</div>
+					</div>
 				</div>
 			)}
 		</div>
