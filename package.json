@@ -67,15 +67,4 @@
 			"artifactName": "${productName}-${version}-portable.${ext}"
 		}
 	}
-		"nsis": {
-			"oneClick": false,
-			"allowToChangeInstallationDirectory": true,
-			"createDesktopShortcut": true,
-			"createStartMenuShortcut": true,
-			"shortcutName": "Tldraw Perso"
-		},
-		"portable": {
-			"artifactName": "${productName}-${version}-portable.${ext}"
-		}
-	}
 }
