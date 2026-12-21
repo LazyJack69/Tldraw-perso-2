@@ -217,8 +217,18 @@ function copyTextWithExecCommand(text: string): boolean {
 }
 
 async function writeTextToClipboard(textOrPromise: string | Promise<string>): Promise<{ ok: boolean; text: string }> {
+	const electronApi = typeof window !== 'undefined' ? window.electronAPI : undefined
+
 	if (typeof textOrPromise === 'string') {
 		if (!textOrPromise) return { ok: false, text: '' }
+		if (electronApi?.writeClipboardText) {
+			try {
+				const ok = await electronApi.writeClipboardText(textOrPromise)
+				if (ok) return { ok: true, text: textOrPromise }
+			} catch {
+				// Repli sur navigator.clipboard / execCommand
+			}
+		}
 		if (navigator.clipboard?.writeText) {
 			try {
 				await navigator.clipboard.writeText(textOrPromise)
@@ -228,6 +238,26 @@ async function writeTextToClipboard(textOrPromise: string | Promise<string>): Pr
 			}
 		}
 		return { ok: copyTextWithExecCommand(textOrPromise), text: textOrPromise }
+	}
+
+	if (electronApi?.writeClipboardText) {
+		const text = await textOrPromise
+		if (!text) return { ok: false, text: '' }
+		try {
+			const ok = await electronApi.writeClipboardText(text)
+			if (ok) return { ok: true, text }
+		} catch {
+			// Repli sur navigator.clipboard / execCommand
+		}
+		if (navigator.clipboard?.writeText) {
+			try {
+				await navigator.clipboard.writeText(text)
+				return { ok: true, text }
+			} catch {
+				// Repli via execCommand ci-dessous
+			}
+		}
+		return { ok: copyTextWithExecCommand(text), text }
 	}
 
 	if (navigator.clipboard?.write && typeof ClipboardItem !== 'undefined') {
@@ -522,6 +552,7 @@ function App() {
 	const inputRef = useRef<HTMLInputElement>(null)
 	const tldrInputRef = useRef<HTMLInputElement>(null)
 	const fileHandleRef = useRef<BrowserFileHandle | null>(null)
+	const activeFilePathRef = useRef<string | null>(null)
 	const savedFileNameRef = useRef<string | null>(null)
 	const hasSavedFileRef = useRef(false)
 	const isSavingRef = useRef(false)
@@ -748,6 +779,7 @@ function App() {
 		editor.resetZoom()
 
 		fileHandleRef.current = null
+		activeFilePathRef.current = null
 		savedFileNameRef.current = null
 		hasSavedFileRef.current = false
 		setSavedFileName(null)
@@ -761,8 +793,15 @@ function App() {
 		setNotice('Nouveau tableau créé.')
 	}, [autosaveKey])
 
-	// « New Window » : ouvre une fenêtre indépendante avec une session isolée (nouveau cache localStorage)
+	// « New Window » : ouvre une fenêtre native Electron (ou un onglet navigateur) avec une session isolée
 	const handleNewWindow = useCallback(() => {
+		const electronApi = window.electronAPI
+		if (electronApi?.openNewWindow) {
+			void electronApi.openNewWindow(createWindowSessionId()).catch(() => {
+				setNotice("Impossible d'ouvrir une nouvelle fenêtre.")
+			})
+			return
+		}
 		const url = buildNewWindowUrl()
 		const opened = window.open(url, '_blank', 'noopener,noreferrer')
 		if (!opened) {
@@ -781,6 +820,32 @@ function App() {
 
 			try {
 				const json = JSON.stringify(editor.getSnapshot())
+				const electronApi = window.electronAPI
+
+				// 0. Mode Electron : dialogues natifs et écrasement direct via IPC sécurisé
+				if (electronApi?.saveTldrFile) {
+					const result = await electronApi.saveTldrFile({
+						filePath: forceSaveAs ? null : activeFilePathRef.current,
+						suggestedName: savedFileNameRef.current || 'dessin',
+						content: json,
+						forceSaveAs,
+					})
+					if (result.canceled) return
+					if (result.error) {
+						throw new Error(result.error)
+					}
+					if (result.filePath && result.fileName) {
+						activeFilePathRef.current = result.filePath
+						fileHandleRef.current = null
+						savedFileNameRef.current = result.fileName
+						hasSavedFileRef.current = true
+						setSavedFileName(result.fileName)
+						persistSavedSnapshot(json, result.fileName)
+						triggerSavedFeedback()
+					}
+					return
+				}
+
 				const picker = (window as FileSystemPickerWindow).showSaveFilePicker
 
 				// 1. Poignée File System Access existante -> écrasement direct sur disque sans dialogue
@@ -920,9 +985,14 @@ function App() {
 		return () => window.removeEventListener('keydown', handleGlobalShortcuts, { capture: true })
 	}, [handleSave, handleSaveAs, handleNewWindow])
 
-	// « Ouvrir » : charge un fichier .tldr en conservant si possible son FileSystemFileHandle
+	// « Ouvrir » : charge un fichier .tldr en conservant son chemin Electron ou son FileSystemFileHandle
 	const loadTldrFile = useCallback(
-		async (file: File | null | undefined, handle: BrowserFileHandle | null = null, skipConfirm = false) => {
+		async (
+			file: File | null | undefined,
+			handle: BrowserFileHandle | null = null,
+			skipConfirm = false,
+			electronFilePath: string | null = null
+		) => {
 			const editor = editorRef.current
 			if (!editor || !file) return
 			if (
@@ -939,6 +1009,7 @@ function App() {
 				if (isEditorSnapshot(parsed)) {
 					editor.loadSnapshot(parsed)
 					fileHandleRef.current = handle
+					activeFilePathRef.current = electronFilePath
 					savedFileNameRef.current = file.name
 					hasSavedFileRef.current = true
 					setSavedFileName(file.name)
@@ -954,6 +1025,7 @@ function App() {
 				}
 				editor.loadSnapshot(getSnapshot(result.value))
 				fileHandleRef.current = handle
+				activeFilePathRef.current = electronFilePath
 				savedFileNameRef.current = file.name
 				hasSavedFileRef.current = true
 				setSavedFileName(file.name)
@@ -969,6 +1041,21 @@ function App() {
 	const triggerOpenFile = useCallback(async () => {
 		const editor = editorRef.current
 		if (!editor) return
+
+		const electronApi = window.electronAPI
+		if (electronApi?.openTldrFile) {
+			const result = await electronApi.openTldrFile()
+			if (result.canceled) return
+			if (result.error || !result.content || !result.fileName) {
+				setNotice(result.error ? `Impossible d'ouvrir le fichier : ${result.error}` : "Impossible d'ouvrir le fichier.")
+				return
+			}
+			const file = new File([result.content], result.fileName, {
+				type: 'application/vnd.tldraw+json',
+			})
+			await loadTldrFile(file, null, false, result.filePath ?? null)
+			return
+		}
 
 		const picker = (window as FileSystemPickerWindow).showOpenFilePicker
 		if (typeof picker === 'function') {
@@ -1280,8 +1367,8 @@ function App() {
 	const assetUrls = useMemo(
 		() => ({
 			icons: {
-				'tool-stamp': '/icons/tool-stamp.svg',
-				square: '/icons/square.svg',
+				'tool-stamp': './icons/tool-stamp.svg',
+				square: './icons/square.svg',
 			},
 		}),
 		[]

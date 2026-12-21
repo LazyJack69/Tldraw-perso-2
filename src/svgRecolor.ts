@@ -19,6 +19,43 @@ export interface SvgRecolorOptions {
 	fill?: string
 	fillEnabled?: boolean
 	fillOpacity?: number
+	/** When true and fillEnabled is true, also fill shapes that originally had fill="none" / "transparent" */
+	fillNoneShapes?: boolean
+	/** Per-color overrides keyed by `${kind}:${originalHex}` (e.g. "fill:#FF5733") -> new `#RRGGBB` */
+	colorOverrides?: Record<string, string>
+	/** Per-element overrides keyed by `${elementIndex}:${kind}` (e.g. "2:fill") -> new `#RRGGBB` or `'none'` */
+	elementOverrides?: Record<string, string>
+}
+
+export type SvgPaintKind = 'fill' | 'stroke' | 'stop'
+
+export interface SvgColorPart {
+	/** Deterministic key: e.g. "fill:#FF5733" or "el:2:fill" */
+	id: string
+	kind: SvgPaintKind
+	/** Original normalized `#RRGGBB` hex from the un-recolored SVG, or `'none'` when originally unfilled/no stroke */
+	originalColor: string
+	/** Current displayed `#RRGGBB` hex after applying overrides */
+	currentColor: string
+	/** Friendly human label for the properties panel */
+	label: string
+	/** Number of shapes/stops sharing this color part */
+	count: number
+	/** Document-order indices of elements belonging to this part */
+	elementIndices: number[]
+	/** True when this part has been modified from its original color/enabled state */
+	modified: boolean
+	/** Whether this paint part is currently enabled/visible (false for `fill="none"` / disabled parts) */
+	enabled?: boolean
+	/** True when the original SVG element had `none` / `transparent` (or no paint) for this channel */
+	originallyNone?: boolean
+	/** True when the UI should display an independent enable/disable toggle for this part */
+	toggleable?: boolean
+}
+
+export interface ExtractedSvgParts {
+	byColor: SvgColorPart[]
+	byElement: SvgColorPart[]
 }
 
 export interface SvgPaintInfo {
@@ -751,11 +788,368 @@ export function inspectSvgPaints(svgText: string): SvgPaintInfo {
 	}
 }
 
+function resolveOriginalHex(raw: string | null | undefined, rootColorHex: string): string | null {
+	if (!raw) return null
+	const clean = stripImportant(raw).trim()
+	if (!clean || isNoneOrTransparent(clean) || isUrlPaint(clean) || isInheritLike(clean)) return null
+	if (clean.toLowerCase() === 'currentcolor') return rootColorHex
+	return normalizeColorToHex(clean)
+}
+
+function setInlineStyleProperty(el: Element, prop: string, value: string) {
+	const raw = el.getAttribute('style') ?? ''
+	const decls = raw ? parseDeclarations(raw) : []
+	const lower = prop.toLowerCase()
+	const filtered = decls.filter((d) => d.prop !== lower)
+	filtered.push({ prop: lower, value, important: false })
+	el.setAttribute('style', serializeDeclarations(filtered))
+}
+
+function hasInlineStyleProp(styleRaw: string | null | undefined, prop: string): boolean {
+	if (!styleRaw) return false
+	const target = prop.toLowerCase()
+	return parseDeclarations(styleRaw).some((d) => d.prop === target)
+}
+
+function getFriendlyElementLabel(el: Element, tag: string, tagOrdinal: number, kind: SvgPaintKind): string {
+	const kindLabel = kind === 'fill' ? 'Remplissage' : kind === 'stroke' ? 'Contour' : 'Dégradé'
+	const id = el.getAttribute('id')?.trim()
+	if (id) return `#${id} · ${kindLabel}`
+	const ariaLabel = el.getAttribute('aria-label')?.trim()
+	if (ariaLabel) return `${ariaLabel} · ${kindLabel}`
+	const className = el.getAttribute('class')?.trim()?.split(/\s+/)[0]
+	if (className) return `.${className} · ${kindLabel}`
+	return `${tag} ${tagOrdinal} · ${kindLabel}`
+}
+
+/**
+ * Extract individual colorable parts from an SVG markup string:
+ * - `byColor`: unique (fill/stroke/stop, originalHex) pairs across attributes, inline styles, and `<style>` blocks
+ * - `byElement`: individual drawable shape elements so identical-color parts can be recolored independently
+ */
+export function extractSvgColorParts(
+	originalSvg: string,
+	currentStyle: SvgRecolorOptions = {}
+): ExtractedSvgParts {
+	const parsed = parseSvgDocument(originalSvg)
+	if (!parsed) return { byColor: [], byElement: [] }
+
+	const { root } = parsed
+	sanitizeSvgElement(root)
+
+	const rootColorHex = normalizeColorToHex(root.getAttribute('color')) ?? '#000000'
+	const cssFillByEl = new WeakMap<Element, string>()
+	const cssStrokeByEl = new WeakMap<Element, string>()
+	const colorOverrides = currentStyle.colorOverrides ?? {}
+	const elementOverrides = currentStyle.elementOverrides ?? {}
+
+	// Map `<style>` rules to matched elements
+	for (const styleEl of Array.from(root.querySelectorAll('style'))) {
+		transformCssText(styleEl.textContent ?? '', (selector, decls) => {
+			const matched = safeQuerySelectorAll(root, selector)
+			for (const decl of decls) {
+				if (decl.prop === 'fill') {
+					for (const el of matched) cssFillByEl.set(el, decl.value)
+				} else if (decl.prop === 'stroke') {
+					for (const el of matched) cssStrokeByEl.set(el, decl.value)
+				}
+			}
+			return decls
+		})
+	}
+
+	const getEffectiveOriginal = (el: Element, prop: 'fill' | 'stroke'): string | null => {
+		let cur: Element | null = el
+		while (cur) {
+			const inlineStyle = cur.getAttribute('style')
+			if (inlineStyle) {
+				const decls = parseDeclarations(inlineStyle)
+				const found = decls.filter((d) => d.prop === prop).pop()
+				if (found && !isInheritLike(found.value)) return found.value
+			}
+			const cssVal = prop === 'fill' ? cssFillByEl.get(cur) : cssStrokeByEl.get(cur)
+			if (cssVal && !isInheritLike(cssVal)) return cssVal
+
+			const attrVal = cur.getAttribute(prop)
+			if (attrVal && !isInheritLike(attrVal)) return attrVal
+
+			if (cur === root) break
+			cur = cur.parentElement
+		}
+		return null
+	}
+
+	const colorMap = new Map<string, SvgColorPart>()
+	const byElement: SvgColorPart[] = []
+	const tagCounts = new Map<string, number>()
+
+	const recordColorPart = (
+		kind: SvgPaintKind,
+		originalHex: string,
+		elIndex: number,
+		currentHex: string
+	) => {
+		const key = `${kind}:${originalHex}`
+		const existing = colorMap.get(key)
+		if (existing) {
+			existing.count++
+			if (!existing.elementIndices.includes(elIndex)) existing.elementIndices.push(elIndex)
+			return
+		}
+		const globalHex =
+			kind === 'fill' && currentStyle.fillEnabled !== false
+				? currentStyle.fill
+				: kind === 'stroke' && currentStyle.strokeEnabled !== false
+					? currentStyle.stroke
+					: kind === 'stop' && currentStyle.fillEnabled !== false
+						? currentStyle.fill
+						: undefined
+		const effectiveCurrent = (colorOverrides[key] ?? globalHex ?? currentHex).toUpperCase()
+		const labelPrefix =
+			kind === 'fill' ? 'Remplissage' : kind === 'stroke' ? 'Contour' : 'Dégradé'
+		colorMap.set(key, {
+			id: key,
+			kind,
+			originalColor: originalHex,
+			currentColor: effectiveCurrent,
+			label: labelPrefix,
+			count: 1,
+			elementIndices: [elIndex],
+			modified: effectiveCurrent !== originalHex,
+		})
+	}
+
+	const allElements = [root, ...Array.from(root.querySelectorAll('*'))]
+	for (let idx = 0; idx < allElements.length; idx++) {
+		const el = allElements[idx]
+		if (isInsideExcludedDefinition(el)) continue
+		const tag = el.tagName.toLowerCase()
+
+		if (tag === 'stop') {
+			const inlineDecls = el.getAttribute('style') ? parseDeclarations(el.getAttribute('style')!) : []
+			const rawStop =
+				inlineDecls.filter((d) => d.prop === 'stop-color').pop()?.value ??
+				el.getAttribute('stop-color')
+			const origHex = resolveOriginalHex(rawStop, rootColorHex)
+			if (!origHex) continue
+
+			const elKey = `${idx}:stop`
+			const colorKey = `stop:${origHex}`
+			const currentHex = (
+				elementOverrides[elKey] ??
+				colorOverrides[colorKey] ??
+				(currentStyle.fillEnabled !== false ? currentStyle.fill : undefined) ??
+				origHex
+			).toUpperCase()
+			const ordinal = (tagCounts.get('stop') ?? 0) + 1
+			tagCounts.set('stop', ordinal)
+
+			recordColorPart('stop', origHex, idx, currentHex)
+			byElement.push({
+				id: `el:${elKey}`,
+				kind: 'stop',
+				originalColor: origHex,
+				currentColor: currentHex,
+				label: getFriendlyElementLabel(el, 'stop', ordinal, 'stop'),
+				count: 1,
+				elementIndices: [idx],
+				modified: currentHex !== origHex,
+			})
+			continue
+		}
+
+		if (el.closest('defs, symbol')) continue
+
+		const isShapeTag = FILLABLE_TAGS.has(tag) || STROKABLE_TAGS.has(tag)
+		if (!isShapeTag) continue
+
+		const ordinal = (tagCounts.get(tag) ?? 0) + 1
+		tagCounts.set(tag, ordinal)
+
+		if (FILLABLE_TAGS.has(tag)) {
+			const effFill = getEffectiveOriginal(el, 'fill')
+			const origHex =
+				effFill === null ? '#000000' : resolveOriginalHex(effFill, rootColorHex)
+			const elKey = `${idx}:fill`
+			const elOverride = elementOverrides[elKey]
+			const fallbackFillHex = (
+				currentStyle.fill && normalizeColorToHex(currentStyle.fill)
+					? currentStyle.fill
+					: '#FF5733'
+			).toUpperCase()
+
+			if (origHex) {
+				const colorKey = `fill:${origHex}`
+				const isDisabledByEl = elOverride?.toLowerCase() === 'none'
+				const isDisabledGlobal = !elOverride && currentStyle.fillEnabled === false
+				const enabled = !isDisabledByEl && !isDisabledGlobal
+				const rawCurrent =
+					elOverride && elOverride.toLowerCase() !== 'none'
+						? elOverride
+						: colorOverrides[colorKey] ??
+							(currentStyle.fillEnabled !== false ? currentStyle.fill : undefined) ??
+							origHex
+				const currentHex = rawCurrent.toUpperCase()
+
+				recordColorPart('fill', origHex, idx, currentHex)
+				byElement.push({
+					id: `el:${elKey}`,
+					kind: 'fill',
+					originalColor: origHex,
+					currentColor: currentHex,
+					label: getFriendlyElementLabel(el, tag, ordinal, 'fill'),
+					count: 1,
+					elementIndices: [idx],
+					modified: !enabled || currentHex !== origHex,
+					enabled,
+					originallyNone: false,
+					toggleable: true,
+				})
+			} else {
+				const elOverrideHex =
+					elOverride && elOverride.toLowerCase() !== 'none'
+						? elOverride.toUpperCase()
+						: null
+				const filledGlobally =
+					!elOverride &&
+					currentStyle.fillNoneShapes === true &&
+					currentStyle.fillEnabled === true &&
+					!!currentStyle.fill
+				const enabled = Boolean(elOverrideHex || filledGlobally)
+				const currentHex = elOverrideHex ?? (filledGlobally ? currentStyle.fill!.toUpperCase() : fallbackFillHex)
+
+				byElement.push({
+					id: `el:${elKey}`,
+					kind: 'fill',
+					originalColor: 'none',
+					currentColor: currentHex,
+					label: getFriendlyElementLabel(el, tag, ordinal, 'fill'),
+					count: 1,
+					elementIndices: [idx],
+					modified: enabled,
+					enabled,
+					originallyNone: true,
+					toggleable: true,
+				})
+			}
+		}
+
+		if (STROKABLE_TAGS.has(tag)) {
+			const effStroke = getEffectiveOriginal(el, 'stroke')
+			const origHex = resolveOriginalHex(effStroke, rootColorHex)
+			const elKey = `${idx}:stroke`
+			const elOverride = elementOverrides[elKey]
+			const fallbackStrokeHex = (
+				currentStyle.stroke && normalizeColorToHex(currentStyle.stroke)
+					? currentStyle.stroke
+					: '#1D1D1D'
+			).toUpperCase()
+
+			if (origHex) {
+				const colorKey = `stroke:${origHex}`
+				const isDisabledByEl = elOverride?.toLowerCase() === 'none'
+				const isDisabledGlobal = !elOverride && currentStyle.strokeEnabled === false
+				const enabled = !isDisabledByEl && !isDisabledGlobal
+				const rawCurrent =
+					elOverride && elOverride.toLowerCase() !== 'none'
+						? elOverride
+						: colorOverrides[colorKey] ??
+							(currentStyle.strokeEnabled !== false ? currentStyle.stroke : undefined) ??
+							origHex
+				const currentHex = rawCurrent.toUpperCase()
+
+				recordColorPart('stroke', origHex, idx, currentHex)
+				byElement.push({
+					id: `el:${elKey}`,
+					kind: 'stroke',
+					originalColor: origHex,
+					currentColor: currentHex,
+					label: getFriendlyElementLabel(el, tag, ordinal, 'stroke'),
+					count: 1,
+					elementIndices: [idx],
+					modified: !enabled || currentHex !== origHex,
+					enabled,
+					originallyNone: false,
+					toggleable: true,
+				})
+			} else {
+				const elOverrideHex =
+					elOverride && elOverride.toLowerCase() !== 'none'
+						? elOverride.toUpperCase()
+						: null
+				const enabled = Boolean(elOverrideHex)
+				const currentHex = elOverrideHex ?? fallbackStrokeHex
+
+				byElement.push({
+					id: `el:${elKey}`,
+					kind: 'stroke',
+					originalColor: 'none',
+					currentColor: currentHex,
+					label: getFriendlyElementLabel(el, tag, ordinal, 'stroke'),
+					count: 1,
+					elementIndices: [idx],
+					modified: enabled,
+					enabled,
+					originallyNone: true,
+					toggleable: true,
+				})
+			}
+		}
+	}
+
+	const byColor = Array.from(colorMap.values())
+	const kindCounts = new Map<SvgPaintKind, number>()
+	for (const p of byColor) {
+		kindCounts.set(p.kind, (kindCounts.get(p.kind) ?? 0) + 1)
+	}
+	const kindSeen = new Map<SvgPaintKind, number>()
+	for (const p of byColor) {
+		if ((kindCounts.get(p.kind) ?? 0) > 1) {
+			const n = (kindSeen.get(p.kind) ?? 0) + 1
+			kindSeen.set(p.kind, n)
+			p.label = `${p.label} ${n}`
+		}
+	}
+
+	return { byColor, byElement }
+}
+
+/**
+ * Render a transient hover-highlight data URL that keeps the target element indices at full
+ * brightness and softly dims the rest of the SVG. Never modifies stored SVG assets or undo history.
+ */
+export function renderSvgHighlightPreview(
+	originalSvg: string,
+	options: SvgRecolorOptions,
+	highlightElementIndices: number[]
+): string | null {
+	const recolored = recolorSvgMarkup(originalSvg, options)
+	const parsed = parseSvgDocument(recolored)
+	if (!parsed) return null
+	const { root } = parsed
+	const highlighted = new Set(highlightElementIndices)
+	const allElements = [root, ...Array.from(root.querySelectorAll('*'))]
+
+	for (let idx = 0; idx < allElements.length; idx++) {
+		const el = allElements[idx]
+		if (isInsideExcludedDefinition(el) || el.closest('defs, symbol')) continue
+		const tag = el.tagName.toLowerCase()
+		if (!(FILLABLE_TAGS.has(tag) || STROKABLE_TAGS.has(tag))) continue
+		if (!highlighted.has(idx)) {
+			el.setAttribute('opacity', '0.16')
+		}
+	}
+
+	return encodeSvgDataUrl(new XMLSerializer().serializeToString(root))
+}
+
 /**
  * Dynamically recolor ANY SVG markup string while preserving:
  * - viewBox, width, height, preserveAspectRatio, paths, and transforms
  * - intentional `none` / `transparent` values (so cutouts & stroke-only icons stay intact)
  * - `<mask>` and `<clipPath>` luminance definitions (so cutouts never break)
+ * Supports per-element overrides (`elementOverrides`), per-color overrides (`colorOverrides`),
+ * and global fill/stroke overrides with precedence: element > color > global > original.
  */
 export function recolorSvgMarkup(originalSvg: string, options: SvgRecolorOptions): string {
 	const parsed = parseSvgDocument(originalSvg)
@@ -764,12 +1158,61 @@ export function recolorSvgMarkup(originalSvg: string, options: SvgRecolorOptions
 	const { root } = parsed
 	sanitizeSvgElement(root)
 
+	const rootColorHex = normalizeColorToHex(root.getAttribute('color')) ?? '#000000'
+	const colorOverrides = options.colorOverrides ?? {}
+	const elementOverrides = options.elementOverrides ?? {}
+	const hasAnyColorOverride = Object.keys(colorOverrides).length > 0
+	const hasAnyElementOverride = Object.keys(elementOverrides).length > 0
+
+	const resolveColorForDecl = (
+		kind: SvgPaintKind,
+		rawValue: string,
+		elIndex?: number
+	): string | null => {
+		if (isInheritLike(rawValue) || isNoneOrTransparent(rawValue) || isUrlPaint(rawValue)) {
+			return null
+		}
+		if (kind === 'fill' && options.fillEnabled === false) return 'none'
+		if (kind === 'stroke' && options.strokeEnabled === false) return 'none'
+
+		if (elIndex !== undefined) {
+			const elOverride = elementOverrides[`${elIndex}:${kind}`]
+			if (elOverride) return elOverride
+		}
+
+		const origHex = resolveOriginalHex(rawValue, rootColorHex)
+		if (origHex) {
+			const colorOverride = colorOverrides[`${kind}:${origHex}`]
+			if (colorOverride) return colorOverride
+		}
+
+		if (kind === 'fill' && options.fill !== undefined) return options.fill
+		if (kind === 'stroke' && options.stroke !== undefined) return options.stroke
+		if (kind === 'stop') {
+			if (options.fill !== undefined && options.fillEnabled !== false) return options.fill
+			if (options.stroke !== undefined && options.strokeEnabled !== false) return options.stroke
+		}
+		return null
+	}
+
+	const elementIndexMap = new WeakMap<Element, number>()
+	const allElements = [root, ...Array.from(root.querySelectorAll('*'))]
+	for (let idx = 0; idx < allElements.length; idx++) {
+		elementIndexMap.set(allElements[idx], idx)
+	}
+
 	// Record elements that receive an explicit fill/stroke from `<style>` rules BEFORE rewriting,
 	// so we don't mistakenly treat a CSS-styled element as having an implicit default black fill.
 	const hasCssFillRule = new WeakSet<Element>()
 	const hasCssStrokeRule = new WeakSet<Element>()
+	const hasCssFillOpacityRule = new WeakSet<Element>()
+	const hasCssStrokeOpacityRule = new WeakSet<Element>()
 	const cssFillIsNone = new WeakSet<Element>()
 	const cssStrokeIsNone = new WeakSet<Element>()
+	const cssFillOriginal = new WeakMap<Element, string>()
+	const cssStrokeOriginal = new WeakMap<Element, string>()
+	const shouldFillNoneShapes =
+		options.fillNoneShapes === true && options.fillEnabled === true && options.fill !== undefined
 
 	// 1. Rewrite inline `<style>` tags
 	for (const styleEl of Array.from(root.querySelectorAll('style'))) {
@@ -780,18 +1223,64 @@ export function recolorSvgMarkup(originalSvg: string, options: SvgRecolorOptions
 				if (decl.prop === 'fill') {
 					for (const el of matched) {
 						hasCssFillRule.add(el)
+						cssFillOriginal.set(el, decl.value)
 						if (isNoneOrTransparent(decl.value)) cssFillIsNone.add(el)
 					}
-				} else if (decl.prop === 'stroke') {
+					const next = resolveColorForDecl('fill', decl.value)
+					if (next !== null && next !== decl.value) {
+						return { prop: decl.prop, value: next, important: false }
+					}
+					const dropImportant =
+						(shouldFillNoneShapes && isNoneOrTransparent(decl.value)) ||
+						(hasAnyElementOverride &&
+							matched.some((el) => elementOverrides[`${elementIndexMap.get(el)}:fill`] !== undefined))
+					if (dropImportant) {
+						return { prop: decl.prop, value: decl.value, important: false }
+					}
+					return decl
+				}
+				if (decl.prop === 'stroke') {
 					for (const el of matched) {
 						hasCssStrokeRule.add(el)
+						cssStrokeOriginal.set(el, decl.value)
 						if (isNoneOrTransparent(decl.value)) cssStrokeIsNone.add(el)
 					}
+					const next = resolveColorForDecl('stroke', decl.value)
+					if (next !== null && next !== decl.value) {
+						return { prop: decl.prop, value: next, important: false }
+					}
+					if (
+						hasAnyElementOverride &&
+						matched.some((el) => elementOverrides[`${elementIndexMap.get(el)}:stroke`] !== undefined)
+					) {
+						return { prop: decl.prop, value: decl.value, important: false }
+					}
+					return decl
+				}
+				if (decl.prop === 'fill-opacity') {
+					for (const el of matched) hasCssFillOpacityRule.add(el)
+					if (options.fillOpacity !== undefined) {
+						return { prop: decl.prop, value: decl.value, important: false }
+					}
+					return decl
+				}
+				if (decl.prop === 'stroke-opacity') {
+					for (const el of matched) hasCssStrokeOpacityRule.add(el)
+					if (options.strokeOpacity !== undefined) {
+						return { prop: decl.prop, value: decl.value, important: false }
+					}
+					return decl
+				}
+				if (decl.prop === 'stop-color') {
+					const next = resolveColorForDecl('stop', decl.value)
+					if (next !== null && next !== decl.value) {
+						return { prop: decl.prop, value: next, important: false }
+					}
+					return decl
 				}
 
 				const next = rewritePaintValue(decl.prop, decl.value, options)
 				if (next !== null && next !== decl.value) {
-					// Drop !important on rewritten paint rules so nothing fights the user's choice
 					return { prop: decl.prop, value: next, important: false }
 				}
 				return decl
@@ -805,9 +1294,12 @@ export function recolorSvgMarkup(originalSvg: string, options: SvgRecolorOptions
 	const walk = (
 		el: Element,
 		inheritedFill: string | null,
-		inheritedStroke: string | null
+		inheritedStroke: string | null,
+		origInheritedFill: string | null,
+		origInheritedStroke: string | null
 	) => {
 		const tag = el.tagName.toLowerCase()
+		const elIndex = elementIndexMap.get(el)
 
 		// Never recolor inside <mask>, <clipPath>, or <filter> — they rely on luminance values
 		if (tag === 'mask' || tag === 'clippath' || tag === 'filter') return
@@ -816,21 +1308,49 @@ export function recolorSvgMarkup(originalSvg: string, options: SvgRecolorOptions
 		const inlineStyleRaw = el.getAttribute('style')
 		let inlineFill: string | null = null
 		let inlineStroke: string | null = null
+		let origInlineFill: string | null = null
+		let origInlineStroke: string | null = null
 
 		if (inlineStyleRaw) {
 			const decls = parseDeclarations(inlineStyleRaw)
 			let changed = false
 			const updated = decls.map((decl) => {
-				if (decl.prop === 'fill') inlineFill = decl.value
-				if (decl.prop === 'stroke') inlineStroke = decl.value
+				if (decl.prop === 'fill') {
+					origInlineFill = decl.value
+					inlineFill = decl.value
+					const next = resolveColorForDecl('fill', decl.value, elIndex)
+					if (next !== null && next !== decl.value) {
+						changed = true
+						inlineFill = next
+						return { prop: decl.prop, value: next, important: false }
+					}
+					return decl
+				}
+				if (decl.prop === 'stroke') {
+					origInlineStroke = decl.value
+					inlineStroke = decl.value
+					const next = resolveColorForDecl('stroke', decl.value, elIndex)
+					if (next !== null && next !== decl.value) {
+						changed = true
+						inlineStroke = next
+						return { prop: decl.prop, value: next, important: false }
+					}
+					return decl
+				}
+				if (decl.prop === 'stop-color') {
+					const next = resolveColorForDecl('stop', decl.value, elIndex)
+					if (next !== null && next !== decl.value) {
+						changed = true
+						return { prop: decl.prop, value: next, important: false }
+					}
+					return decl
+				}
 
 				const next = rewritePaintValue(decl.prop, decl.value, options, {
 					inGradientStop: tag === 'stop',
 				})
 				if (next !== null && next !== decl.value) {
 					changed = true
-					if (decl.prop === 'fill') inlineFill = next
-					if (decl.prop === 'stroke') inlineStroke = next
 					return { prop: decl.prop, value: next, important: false }
 				}
 				return decl
@@ -840,8 +1360,8 @@ export function recolorSvgMarkup(originalSvg: string, options: SvgRecolorOptions
 			}
 		}
 
-		// Handle root <svg> `color` attribute so `currentColor` references resolve cleanly
-		if (tag === 'svg') {
+		// Handle root <svg> `color` attribute ONLY when using global fill/stroke overrides
+		if (tag === 'svg' && !hasAnyColorOverride && !hasAnyElementOverride) {
 			const hasExplicitFillChange = options.fill !== undefined && options.fillEnabled !== false
 			const hasExplicitStrokeChange = options.stroke !== undefined && options.strokeEnabled !== false
 			if (hasExplicitFillChange && hasExplicitStrokeChange) {
@@ -857,8 +1377,10 @@ export function recolorSvgMarkup(originalSvg: string, options: SvgRecolorOptions
 		if (tag === 'stop') {
 			const stopAttr = el.getAttribute('stop-color')
 			if (stopAttr && !isNoneOrTransparent(stopAttr)) {
-				const next = rewritePaintValue('stop-color', stopAttr, options, { inGradientStop: true })
+				const next = resolveColorForDecl('stop', stopAttr, elIndex)
 				if (next) el.setAttribute('stop-color', next)
+			} else if (elIndex !== undefined && elementOverrides[`${elIndex}:stop`]) {
+				setInlineStyleProperty(el, 'stop-color', elementOverrides[`${elIndex}:stop`])
 			}
 			return
 		}
@@ -869,20 +1391,25 @@ export function recolorSvgMarkup(originalSvg: string, options: SvgRecolorOptions
 		const attrColor = el.getAttribute('color')
 
 		if (PAINT_TAGS.has(tag)) {
-			if (attrColor && !isNoneOrTransparent(attrColor)) {
+			if (attrColor && !isNoneOrTransparent(attrColor) && !hasAnyColorOverride && !hasAnyElementOverride) {
 				const next = rewritePaintValue('color', attrColor, options)
 				if (next) el.setAttribute('color', next)
 			}
 
 			if (attrFill !== null) {
-				const next = rewritePaintValue('fill', attrFill, options)
+				const next = resolveColorForDecl('fill', attrFill, elIndex)
 				if (next !== null) el.setAttribute('fill', next)
 			}
 
 			if (attrStroke !== null) {
-				const next = rewritePaintValue('stroke', attrStroke, options)
+				const next = resolveColorForDecl('stroke', attrStroke, elIndex)
 				if (next !== null) el.setAttribute('stroke', next)
 			}
+
+			const origEffectiveFill =
+				origInlineFill ?? cssFillOriginal.get(el) ?? attrFill ?? origInheritedFill
+			const origEffectiveStroke =
+				origInlineStroke ?? cssStrokeOriginal.get(el) ?? attrStroke ?? origInheritedStroke
 
 			// Determine effective fill/stroke for this element
 			const effectiveFill =
@@ -900,37 +1427,137 @@ export function recolorSvgMarkup(originalSvg: string, options: SvgRecolorOptions
 			// Implicit SVG default fill: shapes with no fill defined anywhere default to black
 			const isFillable = FILLABLE_TAGS.has(tag)
 			const fillIsImplicitDefault = isFillable && (effectiveFill === null || effectiveFill === '')
+			const isRenderedShape = isFillable || STROKABLE_TAGS.has(tag)
+			const elFillOverride =
+				isRenderedShape && elIndex !== undefined ? elementOverrides[`${elIndex}:fill`] : undefined
+			const elStrokeOverride =
+				isRenderedShape && elIndex !== undefined ? elementOverrides[`${elIndex}:stroke`] : undefined
+			let forcedSolidFill = false
+			let forcedSolidStroke = false
+
 			if (fillIsImplicitDefault && !el.closest('defs, symbol')) {
 				if (options.fillEnabled === false) {
 					el.setAttribute('fill', 'none')
-				} else if (options.fill !== undefined) {
-					el.setAttribute('fill', options.fill)
+				} else {
+					const implicitTarget =
+						elFillOverride ??
+						colorOverrides['fill:#000000'] ??
+						options.fill
+					if (implicitTarget) {
+						el.setAttribute('fill', implicitTarget)
+						if (implicitTarget.toLowerCase() !== 'none') forcedSolidFill = true
+					}
+				}
+			}
+
+			// Global solid interior fill when user explicitly enabled Fill on originally `none`/`transparent` shapes
+			if (
+				!elFillOverride &&
+				isFillable &&
+				!el.closest('defs, symbol') &&
+				shouldFillNoneShapes &&
+				options.fill &&
+				(effectiveFill === null || effectiveFill === '' || isNoneOrTransparent(effectiveFill))
+			) {
+				el.setAttribute('fill', options.fill)
+				if (hasCssFillRule.has(el) || hasInlineStyleProp(inlineStyleRaw, 'fill')) {
+					setInlineStyleProperty(el, 'fill', options.fill)
+				}
+				forcedSolidFill = true
+			}
+
+			// Apply direct per-element fill override (supports both solid hex colors and 'none')
+			if (elFillOverride) {
+				const target = elFillOverride.toLowerCase() === 'none' ? 'none' : elFillOverride
+				el.setAttribute('fill', target)
+				if (hasCssFillRule.has(el) || hasInlineStyleProp(inlineStyleRaw, 'fill')) {
+					setInlineStyleProperty(el, 'fill', target)
+				}
+				forcedSolidFill = target !== 'none'
+			} else if (
+				isFillable &&
+				!el.closest('defs, symbol') &&
+				origEffectiveFill &&
+				!isNoneOrTransparent(origEffectiveFill) &&
+				!isUrlPaint(origEffectiveFill)
+			) {
+				const origFillHex = resolveOriginalHex(origEffectiveFill, rootColorHex)
+				const colorTarget = origFillHex ? colorOverrides[`fill:${origFillHex}`] : undefined
+				if (colorTarget && !attrFill && !origInlineFill && !hasCssFillRule.has(el)) {
+					el.setAttribute('fill', colorTarget)
+				}
+			}
+
+			// Apply direct per-element stroke override (supports both solid hex colors and 'none')
+			if (elStrokeOverride) {
+				const target = elStrokeOverride.toLowerCase() === 'none' ? 'none' : elStrokeOverride
+				el.setAttribute('stroke', target)
+				if (hasCssStrokeRule.has(el) || hasInlineStyleProp(inlineStyleRaw, 'stroke')) {
+					setInlineStyleProperty(el, 'stroke', target)
+				}
+				forcedSolidStroke = target !== 'none'
+			} else if (
+				STROKABLE_TAGS.has(tag) &&
+				!el.closest('defs, symbol') &&
+				origEffectiveStroke &&
+				!isNoneOrTransparent(origEffectiveStroke) &&
+				!isUrlPaint(origEffectiveStroke)
+			) {
+				const origStrokeHex = resolveOriginalHex(origEffectiveStroke, rootColorHex)
+				const colorTarget = origStrokeHex ? colorOverrides[`stroke:${origStrokeHex}`] : undefined
+				if (colorTarget && !attrStroke && !origInlineStroke && !hasCssStrokeRule.has(el)) {
+					el.setAttribute('stroke', colorTarget)
 				}
 			}
 
 			// Apply opacity / width / linecap / linejoin to elements that actually paint fill/stroke
+			const elFillExplicitlyNone = elFillOverride?.toLowerCase() === 'none'
+			const elStrokeExplicitlyNone = elStrokeOverride?.toLowerCase() === 'none'
+
 			const hasVisibleFill =
-				(fillIsImplicitDefault && options.fillEnabled !== false && options.fill !== undefined) ||
-				(effectiveFill !== null &&
-					effectiveFill !== '' &&
-					!isNoneOrTransparent(effectiveFill) &&
-					!isInheritLike(effectiveFill))
+				!elFillExplicitlyNone &&
+				(forcedSolidFill ||
+					(fillIsImplicitDefault && options.fillEnabled !== false && options.fill !== undefined) ||
+					(effectiveFill !== null &&
+						effectiveFill !== '' &&
+						!isNoneOrTransparent(effectiveFill) &&
+						!isInheritLike(effectiveFill)))
 
 			const hasVisibleStroke =
-				effectiveStroke !== null &&
-				effectiveStroke !== '' &&
-				!isNoneOrTransparent(effectiveStroke) &&
-				!isInheritLike(effectiveStroke)
+				!elStrokeExplicitlyNone &&
+				(forcedSolidStroke ||
+					(effectiveStroke !== null &&
+						effectiveStroke !== '' &&
+						!isNoneOrTransparent(effectiveStroke) &&
+						!isInheritLike(effectiveStroke)))
 
-			if (isFillable && hasVisibleFill && options.fillOpacity !== undefined && options.fillEnabled !== false) {
-				el.setAttribute('fill-opacity', String(round2(clamp01(options.fillOpacity))))
-			} else if (attrFill && !isNoneOrTransparent(attrFill) && options.fillOpacity !== undefined && options.fillEnabled !== false) {
-				el.setAttribute('fill-opacity', String(round2(clamp01(options.fillOpacity))))
+			const canApplyFillOpacity =
+				options.fillOpacity !== undefined &&
+				(forcedSolidFill || options.fillEnabled !== false)
+
+			if (isFillable && hasVisibleFill && canApplyFillOpacity) {
+				const opacityVal = String(round2(clamp01(options.fillOpacity!)))
+				el.setAttribute('fill-opacity', opacityVal)
+				if (hasCssFillOpacityRule.has(el) || hasInlineStyleProp(inlineStyleRaw, 'fill-opacity')) {
+					setInlineStyleProperty(el, 'fill-opacity', opacityVal)
+				}
+			} else if (attrFill && !isNoneOrTransparent(attrFill) && !elFillExplicitlyNone && canApplyFillOpacity) {
+				const opacityVal = String(round2(clamp01(options.fillOpacity!)))
+				el.setAttribute('fill-opacity', opacityVal)
+				if (hasCssFillOpacityRule.has(el) || hasInlineStyleProp(inlineStyleRaw, 'fill-opacity')) {
+					setInlineStyleProperty(el, 'fill-opacity', opacityVal)
+				}
 			}
 
-			if (STROKABLE_TAGS.has(tag) && hasVisibleStroke && options.strokeEnabled !== false) {
+			const canApplyStrokeProps = forcedSolidStroke || options.strokeEnabled !== false
+
+			if (STROKABLE_TAGS.has(tag) && hasVisibleStroke && canApplyStrokeProps) {
 				if (options.strokeOpacity !== undefined) {
-					el.setAttribute('stroke-opacity', String(round2(clamp01(options.strokeOpacity))))
+					const opacityVal = String(round2(clamp01(options.strokeOpacity)))
+					el.setAttribute('stroke-opacity', opacityVal)
+					if (hasCssStrokeOpacityRule.has(el) || hasInlineStyleProp(inlineStyleRaw, 'stroke-opacity')) {
+						setInlineStyleProperty(el, 'stroke-opacity', opacityVal)
+					}
 				}
 				if (options.strokeWidth !== undefined) {
 					el.setAttribute('stroke-width', String(round2(options.strokeWidth)))
@@ -941,9 +1568,13 @@ export function recolorSvgMarkup(originalSvg: string, options: SvgRecolorOptions
 				if (options.strokeLinejoin !== undefined) {
 					el.setAttribute('stroke-linejoin', options.strokeLinejoin)
 				}
-			} else if (attrStroke && !isNoneOrTransparent(attrStroke) && options.strokeEnabled !== false) {
+			} else if (attrStroke && !isNoneOrTransparent(attrStroke) && !elStrokeExplicitlyNone && canApplyStrokeProps) {
 				if (options.strokeOpacity !== undefined) {
-					el.setAttribute('stroke-opacity', String(round2(clamp01(options.strokeOpacity))))
+					const opacityVal = String(round2(clamp01(options.strokeOpacity)))
+					el.setAttribute('stroke-opacity', opacityVal)
+					if (hasCssStrokeOpacityRule.has(el) || hasInlineStyleProp(inlineStyleRaw, 'stroke-opacity')) {
+						setInlineStyleProperty(el, 'stroke-opacity', opacityVal)
+					}
 				}
 				if (options.strokeWidth !== undefined) {
 					el.setAttribute('stroke-width', String(round2(options.strokeWidth)))
@@ -963,19 +1594,23 @@ export function recolorSvgMarkup(originalSvg: string, options: SvgRecolorOptions
 				(hasCssStrokeRule.has(el) ? (cssStrokeIsNone.has(el) ? 'none' : 'css-paint') : null) ??
 				attrStroke ??
 				inheritedStroke
+			const nextOrigInheritedFill =
+				origInlineFill ?? cssFillOriginal.get(el) ?? attrFill ?? origInheritedFill
+			const nextOrigInheritedStroke =
+				origInlineStroke ?? cssStrokeOriginal.get(el) ?? attrStroke ?? origInheritedStroke
 
 			for (const child of Array.from(el.children)) {
-				walk(child, nextInheritedFill, nextInheritedStroke)
+				walk(child, nextInheritedFill, nextInheritedStroke, nextOrigInheritedFill, nextOrigInheritedStroke)
 			}
 			return
 		}
 
 		for (const child of Array.from(el.children)) {
-			walk(child, inheritedFill, inheritedStroke)
+			walk(child, inheritedFill, inheritedStroke, origInheritedFill, origInheritedStroke)
 		}
 	}
 
-	walk(root, null, null)
+	walk(root, null, null, null, null)
 
 	return new XMLSerializer().serializeToString(root)
 }
@@ -1008,7 +1643,12 @@ export async function applyRecolorToSvgImageShapes(
 	editor: Editor,
 	shapes: TLImageShape[],
 	patch: Partial<SvgRecolorOptions>,
-	opts?: { reset?: boolean }
+	opts?: {
+		reset?: boolean
+		removeColorKey?: string
+		removeElementKey?: string
+		clearChannelOverrides?: 'fill' | 'stroke'
+	}
 ) {
 	if (shapes.length === 0) return
 
@@ -1043,7 +1683,52 @@ export async function applyRecolorToSvgImageShapes(
 
 		const meta = (asset.meta ?? {}) as Record<string, unknown>
 		const prevStyle = (meta.svgStyle as SvgRecolorOptions | undefined) ?? {}
-		const nextStyle: SvgRecolorOptions = opts?.reset ? {} : { ...prevStyle, ...patch }
+
+		let nextStyle: SvgRecolorOptions
+		if (opts?.reset) {
+			nextStyle = {}
+		} else {
+			const nextColorOverrides: Record<string, string> = {
+				...(prevStyle.colorOverrides ?? {}),
+				...(patch.colorOverrides ?? {}),
+			}
+			const nextElementOverrides: Record<string, string> = {
+				...(prevStyle.elementOverrides ?? {}),
+				...(patch.elementOverrides ?? {}),
+			}
+
+			if (opts?.removeColorKey) delete nextColorOverrides[opts.removeColorKey]
+			if (opts?.removeElementKey) delete nextElementOverrides[opts.removeElementKey]
+
+			if (opts?.clearChannelOverrides) {
+				const ch = opts.clearChannelOverrides
+				for (const k of Object.keys(nextColorOverrides)) {
+					if (k.startsWith(`${ch}:`) || (ch === 'fill' && k.startsWith('stop:'))) {
+						delete nextColorOverrides[k]
+					}
+				}
+				for (const k of Object.keys(nextElementOverrides)) {
+					if (k.endsWith(`:${ch}`) || (ch === 'fill' && k.endsWith(':stop'))) {
+						delete nextElementOverrides[k]
+					}
+				}
+			}
+
+			nextStyle = {
+				...prevStyle,
+				...patch,
+			}
+			if (Object.keys(nextColorOverrides).length > 0) {
+				nextStyle.colorOverrides = nextColorOverrides
+			} else {
+				delete nextStyle.colorOverrides
+			}
+			if (Object.keys(nextElementOverrides).length > 0) {
+				nextStyle.elementOverrides = nextElementOverrides
+			} else {
+				delete nextStyle.elementOverrides
+			}
+		}
 
 		const recoloredSvg = opts?.reset
 			? ensureSvgXmlns(originalSvg)

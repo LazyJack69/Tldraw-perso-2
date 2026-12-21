@@ -16,14 +16,18 @@ import {
 } from 'tldraw'
 import { IconLibrary } from './iconLibrary'
 import {
+	type ExtractedSvgParts,
+	type SvgColorPart,
 	type SvgPaintInfo,
 	type SvgRecolorOptions,
 	applyRecolorToSvgImageShapes,
+	extractSvgColorParts,
 	getOriginalSvgForAsset,
 	getOriginalSvgForAssetSync,
 	getSvgImageAssetForShape,
 	inspectSvgPaints,
 	isSvgImageShape,
+	renderSvgHighlightPreview,
 } from './svgRecolor'
 import {
 	type PenStyle,
@@ -259,6 +263,372 @@ function CollapsibleSection(props: {
 	)
 }
 
+type PartMode = 'color' | 'element'
+
+interface VectorColorPartItem extends SvgColorPart {
+	shapeIds: string[]
+}
+
+function buildVectorParts(vectors: VectorPathShape[]): {
+	byColor: VectorColorPartItem[]
+	byElement: VectorColorPartItem[]
+} {
+	const colorMap = new Map<string, VectorColorPartItem>()
+	const byElement: VectorColorPartItem[] = []
+
+	vectors.forEach((shape, idx) => {
+		const num = idx + 1
+		const fillHex = shape.props.fill.toUpperCase()
+		if (shape.props.fillEnabled) {
+			const key = `fill:${fillHex}`
+			const existing = colorMap.get(key)
+			if (existing) {
+				existing.count++
+				existing.shapeIds.push(shape.id)
+				existing.elementIndices.push(idx)
+			} else {
+				colorMap.set(key, {
+					id: key,
+					kind: 'fill',
+					originalColor: fillHex,
+					currentColor: fillHex,
+					label: 'Remplissage',
+					count: 1,
+					elementIndices: [idx],
+					modified: false,
+					enabled: true,
+					shapeIds: [shape.id],
+				})
+			}
+		}
+		byElement.push({
+			id: `vec:${shape.id}:fill`,
+			kind: 'fill',
+			originalColor: shape.props.fillEnabled ? fillHex : 'none',
+			currentColor: fillHex,
+			label: `Tracé ${num} · Remplissage`,
+			count: 1,
+			elementIndices: [idx],
+			modified: false,
+			enabled: shape.props.fillEnabled,
+			originallyNone: !shape.props.fillEnabled,
+			toggleable: true,
+			shapeIds: [shape.id],
+		})
+
+		const strokeHex = shape.props.stroke.toUpperCase()
+		if (shape.props.strokeEnabled) {
+			const key = `stroke:${strokeHex}`
+			const existing = colorMap.get(key)
+			if (existing) {
+				existing.count++
+				existing.shapeIds.push(shape.id)
+				existing.elementIndices.push(idx)
+			} else {
+				colorMap.set(key, {
+					id: key,
+					kind: 'stroke',
+					originalColor: strokeHex,
+					currentColor: strokeHex,
+					label: 'Contour',
+					count: 1,
+					elementIndices: [idx],
+					modified: false,
+					enabled: true,
+					shapeIds: [shape.id],
+				})
+			}
+		}
+		byElement.push({
+			id: `vec:${shape.id}:stroke`,
+			kind: 'stroke',
+			originalColor: shape.props.strokeEnabled ? strokeHex : 'none',
+			currentColor: strokeHex,
+			label: `Tracé ${num} · Contour`,
+			count: 1,
+			elementIndices: [idx],
+			modified: false,
+			enabled: shape.props.strokeEnabled,
+			originallyNone: !shape.props.strokeEnabled,
+			toggleable: true,
+			shapeIds: [shape.id],
+		})
+	})
+
+	const byColor = Array.from(colorMap.values())
+	const kindCounts = new Map<string, number>()
+	for (const p of byColor) kindCounts.set(p.kind, (kindCounts.get(p.kind) ?? 0) + 1)
+	const kindSeen = new Map<string, number>()
+	for (const p of byColor) {
+		if ((kindCounts.get(p.kind) ?? 0) > 1) {
+			const n = (kindSeen.get(p.kind) ?? 0) + 1
+			kindSeen.set(p.kind, n)
+			p.label = `${p.label} ${n}`
+		}
+	}
+
+	return { byColor, byElement }
+}
+
+// Section de recolorisation par partie/couleur réutilisant ColorSelector (palette rapide + sélecteur + hex)
+function SvgPartsColorSection(props: {
+	mode: PartMode
+	onModeChange(mode: PartMode): void
+	parts: Array<SvgColorPart | VectorColorPartItem>
+	activePartId: string | null
+	onSelectPart(part: SvgColorPart | VectorColorPartItem | null): void
+	onChangePartColor(part: SvgColorPart | VectorColorPartItem, hex: string): void
+	onTogglePartEnabled?(part: SvgColorPart | VectorColorPartItem, enabled: boolean): void
+	onResetPart?(part: SvgColorPart | VectorColorPartItem): void
+	onHoverPart?(part: SvgColorPart | VectorColorPartItem | null): void
+}) {
+	const {
+		mode,
+		onModeChange,
+		parts,
+		activePartId,
+		onSelectPart,
+		onChangePartColor,
+		onTogglePartEnabled,
+		onResetPart,
+		onHoverPart,
+	} = props
+
+	return (
+		<div
+			style={{
+				display: 'flex',
+				flexDirection: 'column',
+				gap: 8,
+				padding: '8px 10px',
+				borderRadius: 'var(--tl-radius-2, 6px)',
+				background: 'var(--tl-color-muted-2, rgba(128, 128, 128, 0.06))',
+			}}
+		>
+			<div style={rowStyle}>
+				<span style={{ fontSize: 12, fontWeight: 600 }}>Parties ({parts.length})</span>
+				<div
+					style={{
+						display: 'inline-flex',
+						borderRadius: 4,
+						overflow: 'hidden',
+						border: '1px solid var(--tl-color-divider, rgba(128, 128, 128, 0.3))',
+					}}
+				>
+					<button
+						type="button"
+						onClick={() => onModeChange('color')}
+						style={{
+							padding: '2px 7px',
+							fontSize: 10,
+							border: 'none',
+							background:
+								mode === 'color' ? 'var(--tl-color-selected, #2f80ed)' : 'transparent',
+							color: mode === 'color' ? '#ffffff' : 'inherit',
+							fontWeight: mode === 'color' ? 600 : 400,
+							cursor: 'pointer',
+						}}
+					>
+						Couleurs
+					</button>
+					<button
+						type="button"
+						onClick={() => onModeChange('element')}
+						style={{
+							padding: '2px 7px',
+							fontSize: 10,
+							border: 'none',
+							borderLeft: '1px solid var(--tl-color-divider, rgba(128, 128, 128, 0.3))',
+							background:
+								mode === 'element' ? 'var(--tl-color-selected, #2f80ed)' : 'transparent',
+							color: mode === 'element' ? '#ffffff' : 'inherit',
+							fontWeight: mode === 'element' ? 600 : 400,
+							cursor: 'pointer',
+						}}
+					>
+						Éléments
+					</button>
+				</div>
+			</div>
+
+			<div
+				style={{
+					display: 'flex',
+					flexDirection: 'column',
+					gap: 4,
+					maxHeight: 230,
+					overflowY: 'auto',
+					overflowX: 'hidden',
+					scrollbarGutter: 'stable',
+					boxSizing: 'border-box',
+					paddingRight: 2,
+				}}
+				onMouseLeave={() => onHoverPart?.(null)}
+			>
+				{parts.map((part) => {
+					const isActive = activePartId === part.id
+					const isEnabled = part.enabled !== false
+					const safeColor = HEX.test(part.currentColor) ? part.currentColor : '#FF5733'
+					return (
+						<div
+							key={part.id}
+							style={{
+								display: 'flex',
+								flexDirection: 'column',
+								gap: 6,
+								borderRadius: 5,
+								border: isActive
+									? '1px solid var(--tl-color-selected, #2f80ed)'
+									: '1px solid var(--tl-color-divider, rgba(128, 128, 128, 0.22))',
+								background: isActive
+									? 'var(--tl-color-panel, #ffffff)'
+									: 'transparent',
+								padding: '4px 6px',
+							}}
+							onMouseEnter={() => onHoverPart?.(part)}
+						>
+							<div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+								{part.toggleable && onTogglePartEnabled && (
+									<input
+										type="checkbox"
+										checked={isEnabled}
+										title={
+											isEnabled
+												? `Désactiver ${part.label}`
+												: `Activer ${part.label} en couleur unie`
+										}
+										onChange={(e) => {
+											e.stopPropagation()
+											onTogglePartEnabled(part, e.target.checked)
+										}}
+										style={{
+											margin: 0,
+											width: 13,
+											height: 13,
+											cursor: 'pointer',
+											accentColor: '#2f80ed',
+											flexShrink: 0,
+										}}
+									/>
+								)}
+								<button
+									type="button"
+									onClick={() => onSelectPart(isActive ? null : part)}
+									title={`${part.label} (${isEnabled ? safeColor : 'aucun'}) — Cliquer pour modifier`}
+									style={{
+										display: 'flex',
+										alignItems: 'center',
+										gap: 7,
+										flex: 1,
+										minWidth: 0,
+										padding: 0,
+										border: 'none',
+										background: 'transparent',
+										color: 'inherit',
+										cursor: 'pointer',
+										textAlign: 'left',
+										opacity: isEnabled ? 1 : 0.72,
+									}}
+								>
+									<span
+										style={{
+											width: 16,
+											height: 16,
+											borderRadius: 4,
+											background: isEnabled
+												? safeColor
+												: 'linear-gradient(135deg, transparent 44%, #e03131 44%, #e03131 56%, transparent 56%), repeating-conic-gradient(rgba(128,128,128,0.18) 0% 25%, transparent 0% 50%) 0 0 / 8px 8px',
+											border: '1px solid rgba(128, 128, 128, 0.45)',
+											flexShrink: 0,
+											boxShadow: isEnabled ? 'inset 0 0 0 1px rgba(255,255,255,0.2)' : 'none',
+										}}
+									/>
+									<span
+										style={{
+											fontSize: 11,
+											fontWeight: isActive ? 600 : 500,
+											flex: 1,
+											minWidth: 0,
+											overflow: 'hidden',
+											textOverflow: 'ellipsis',
+											whiteSpace: 'nowrap',
+										}}
+									>
+										{part.label}
+									</span>
+									{mode === 'color' && part.count > 1 && (
+										<span
+											style={{
+												fontSize: 10,
+												opacity: 0.65,
+												fontFamily: 'monospace',
+												flexShrink: 0,
+											}}
+										>
+											×{part.count}
+										</span>
+									)}
+									<span
+										style={{
+											fontSize: 10,
+											fontFamily: 'monospace',
+											opacity: 0.72,
+											flexShrink: 0,
+										}}
+									>
+										{isEnabled ? safeColor : 'aucun'}
+									</span>
+								</button>
+								{part.modified && onResetPart && (
+									<button
+										type="button"
+										title="Restaurer la couleur d'origine de cette partie"
+										onClick={(e) => {
+											e.stopPropagation()
+											onResetPart(part)
+										}}
+										style={{
+											width: 18,
+											height: 18,
+											padding: 0,
+											border: 'none',
+											borderRadius: 3,
+											background: 'transparent',
+											color: 'inherit',
+											opacity: 0.65,
+											cursor: 'pointer',
+											fontSize: 12,
+											lineHeight: '18px',
+											flexShrink: 0,
+										}}
+									>
+										↺
+									</button>
+								)}
+							</div>
+
+							{isActive && (
+								<div
+									style={{
+										paddingTop: 6,
+										borderTop: '1px solid var(--tl-color-divider, rgba(128, 128, 128, 0.18))',
+									}}
+								>
+									<ColorSelector
+										label={isEnabled ? 'Couleur' : 'Activer avec la couleur'}
+										value={safeColor}
+										onChange={(hex) => onChangePartColor(part, hex)}
+									/>
+								</div>
+							)}
+						</div>
+					)
+				})}
+			</div>
+		</div>
+	)
+}
+
 // Panneau de configuration personnalisé des tracés vectoriels et des SVG importés
 export function VectorPropertiesPanel({ isMobile }: { isMobile?: boolean }) {
 	const editor = useEditor()
@@ -309,7 +679,42 @@ export function VectorPropertiesPanel({ isMobile }: { isMobile?: boolean }) {
 		[editor, selectedSvgImages]
 	)
 
-	const [asyncPaintInfo, setAsyncPaintInfo] = useState<{ assetId: string; info: SvgPaintInfo } | null>(null)
+	const [asyncSvgData, setAsyncSvgData] = useState<{
+		assetId: string
+		svg: string
+		info: SvgPaintInfo
+	} | null>(null)
+	const [partMode, setPartMode] = useState<PartMode>('color')
+	const [activePartId, setActivePartId] = useState<string | null>(null)
+
+	// Conserve les shapeIds ciblés lors d'un glissement continu du sélecteur de couleur sur un groupe vectoriel
+	const lockedVectorTargetRef = useRef<{
+		partId: string
+		kind: 'fill' | 'stroke'
+		shapeIds: string[]
+	} | null>(null)
+
+	// Restauration garantie de l'aperçu de survol (aucune mutation du store / historique)
+	const restoreHoverPreviewRef = useRef<(() => void) | null>(null)
+	const clearHoverPreview = () => {
+		if (restoreHoverPreviewRef.current) {
+			restoreHoverPreviewRef.current()
+			restoreHoverPreviewRef.current = null
+		}
+	}
+
+	const selectionKey =
+		selectedVectors.map((s) => s.id).join(',') + '|' + selectedSvgImages.map((s) => s.id).join(',')
+
+	useEffect(() => {
+		clearHoverPreview()
+		setActivePartId(null)
+		lockedVectorTargetRef.current = null
+	}, [selectionKey])
+
+	useEffect(() => {
+		return () => clearHoverPreview()
+	}, [])
 
 	useEffect(() => {
 		if (!primarySvgAsset) return
@@ -318,28 +723,34 @@ export function VectorPropertiesPanel({ isMobile }: { isMobile?: boolean }) {
 		let cancelled = false
 		void getOriginalSvgForAsset(primarySvgAsset).then((svgText) => {
 			if (cancelled || !svgText) return
-			setAsyncPaintInfo({ assetId: primarySvgAsset.id, info: inspectSvgPaints(svgText) })
+			setAsyncSvgData({
+				assetId: primarySvgAsset.id,
+				svg: svgText,
+				info: inspectSvgPaints(svgText),
+			})
 		})
 		return () => {
 			cancelled = true
 		}
 	}, [primarySvgAsset])
 
+	const primaryOriginalSvg = primarySvgAsset
+		? getOriginalSvgForAssetSync(primarySvgAsset) ??
+			(asyncSvgData?.assetId === primarySvgAsset.id ? asyncSvgData.svg : null)
+		: null
+
 	const svgPaintInfo: SvgPaintInfo | null = primarySvgAsset
-		? (() => {
-				const syncSvg = getOriginalSvgForAssetSync(primarySvgAsset)
-				if (syncSvg) return inspectSvgPaints(syncSvg)
-				if (asyncPaintInfo && asyncPaintInfo.assetId === primarySvgAsset.id) {
-					return asyncPaintInfo.info
-				}
-				return {
-					hasFill: true,
-					hasStroke: true,
-					detectedFill: '#1D1D1D',
-					detectedStroke: '#1D1D1D',
-					detectedStrokeWidth: 2,
-				}
-			})()
+		? primaryOriginalSvg
+			? inspectSvgPaints(primaryOriginalSvg)
+			: asyncSvgData?.assetId === primarySvgAsset.id
+				? asyncSvgData.info
+				: {
+						hasFill: true,
+						hasStroke: true,
+						detectedFill: '#1D1D1D',
+						detectedStroke: '#1D1D1D',
+						detectedStrokeWidth: 2,
+					}
 		: null
 
 	const primarySvgMetaStyle: SvgRecolorOptions =
@@ -348,6 +759,27 @@ export function VectorPropertiesPanel({ isMobile }: { isMobile?: boolean }) {
 			| undefined) ?? {}
 
 	const hasSvgOverrides = Object.keys(primarySvgMetaStyle).length > 0
+
+	const extractedSvgParts: ExtractedSvgParts | null =
+		isSvgOnlySelection && primaryOriginalSvg
+			? extractSvgColorParts(primaryOriginalSvg, primarySvgMetaStyle)
+			: null
+
+	const vectorParts = hasVectors ? buildVectorParts(selectedVectors) : null
+	const activePartsList: Array<SvgColorPart | VectorColorPartItem> = isSvgOnlySelection
+		? partMode === 'color'
+			? (extractedSvgParts?.byColor ?? [])
+			: (extractedSvgParts?.byElement ?? [])
+		: vectorParts
+			? partMode === 'color'
+				? vectorParts.byColor
+				: vectorParts.byElement
+			: []
+
+	const showPartsSection =
+		(isSvgOnlySelection &&
+			((extractedSvgParts?.byColor.length ?? 0) > 0 || (extractedSvgParts?.byElement.length ?? 0) > 0)) ||
+		(hasVectors && !hasSvgImages && (selectedVectors.length > 1 || (vectorParts?.byColor.length ?? 0) > 1))
 
 	const isStabiloTool = toolId === 'stabilo' || toolId === 'highlighter'
 	const activeLinecap = isStabiloTool ? 'square' : 'round'
@@ -391,18 +823,36 @@ export function VectorPropertiesPanel({ isMobile }: { isMobile?: boolean }) {
 				fillOpacity: vectorFillSample.props.fillOpacity,
 			}
 		: isSvgOnlySelection && svgPaintInfo
-			? {
-					stroke: primarySvgMetaStyle.stroke ?? svgPaintInfo.detectedStroke ?? '#1D1D1D',
-					strokeEnabled: primarySvgMetaStyle.strokeEnabled ?? svgPaintInfo.hasStroke,
-					strokeOpacity: primarySvgMetaStyle.strokeOpacity ?? 1,
-					strokeWidth: primarySvgMetaStyle.strokeWidth ?? svgPaintInfo.detectedStrokeWidth ?? 2,
-					strokeLinecap: primarySvgMetaStyle.strokeLinecap ?? 'round',
-					strokeLinejoin: primarySvgMetaStyle.strokeLinejoin ?? 'round',
-					fill: primarySvgMetaStyle.fill ?? svgPaintInfo.detectedFill ?? '#1D1D1D',
-					fillEnabled: primarySvgMetaStyle.fillEnabled ?? svgPaintInfo.hasFill,
-					fillOpacity: primarySvgMetaStyle.fillOpacity ?? 1,
-					blur: 0,
-				}
+			? (() => {
+					const elOverrides = primarySvgMetaStyle.elementOverrides ?? {}
+					const hasAnyVisibleFillOverride = Object.entries(elOverrides).some(
+						([k, v]) => k.endsWith(':fill') && v.toLowerCase() !== 'none'
+					)
+					const hasAnyVisibleStrokeOverride = Object.entries(elOverrides).some(
+						([k, v]) => k.endsWith(':stroke') && v.toLowerCase() !== 'none'
+					)
+					const firstVisibleFillOverride = Object.entries(elOverrides).find(
+						([k, v]) => k.endsWith(':fill') && v.toLowerCase() !== 'none'
+					)?.[1]
+					return {
+						stroke: primarySvgMetaStyle.stroke ?? svgPaintInfo.detectedStroke ?? '#1D1D1D',
+						strokeEnabled:
+							primarySvgMetaStyle.strokeEnabled ?? (svgPaintInfo.hasStroke || hasAnyVisibleStrokeOverride),
+						strokeOpacity: primarySvgMetaStyle.strokeOpacity ?? 1,
+						strokeWidth: primarySvgMetaStyle.strokeWidth ?? svgPaintInfo.detectedStrokeWidth ?? 2,
+						strokeLinecap: primarySvgMetaStyle.strokeLinecap ?? 'round',
+						strokeLinejoin: primarySvgMetaStyle.strokeLinejoin ?? 'round',
+						fill:
+							primarySvgMetaStyle.fill ??
+							firstVisibleFillOverride ??
+							svgPaintInfo.detectedFill ??
+							'#FF5733',
+						fillEnabled:
+							primarySvgMetaStyle.fillEnabled ?? (svgPaintInfo.hasFill || hasAnyVisibleFillOverride),
+						fillOpacity: primarySvgMetaStyle.fillOpacity ?? 1,
+						blur: 0,
+					}
+				})()
 			: isStabiloTool
 				? ({ ...stabilo, strokeLinecap: stabilo.strokeLinecap || 'square' } as unknown as PenStyle)
 				: pen
@@ -453,10 +903,197 @@ export function VectorPropertiesPanel({ isMobile }: { isMobile?: boolean }) {
 			if (patch.strokeLinecap !== undefined) svgPatch.strokeLinecap = patch.strokeLinecap
 			if (patch.strokeLinejoin !== undefined) svgPatch.strokeLinejoin = patch.strokeLinejoin
 			if (patch.fill !== undefined) svgPatch.fill = patch.fill
-			if (patch.fillEnabled !== undefined) svgPatch.fillEnabled = patch.fillEnabled
+			if (patch.fillEnabled !== undefined) {
+				svgPatch.fillEnabled = patch.fillEnabled
+				if (patch.fillEnabled === true) {
+					svgPatch.fill = patch.fill ?? style.fill
+					svgPatch.fillNoneShapes = true
+				} else {
+					svgPatch.fillNoneShapes = false
+				}
+			}
 			if (patch.fillOpacity !== undefined) svgPatch.fillOpacity = patch.fillOpacity
 
-			void applyRecolorToSvgImageShapes(editor, selectedSvgImages, svgPatch)
+			const clearChannelOverrides =
+				patch.fillEnabled !== undefined
+					? 'fill'
+					: patch.strokeEnabled !== undefined
+						? 'stroke'
+						: patch.fill !== undefined && patch.stroke === undefined
+							? 'fill'
+							: patch.stroke !== undefined && patch.fill === undefined
+								? 'stroke'
+								: undefined
+
+			clearHoverPreview()
+			void applyRecolorToSvgImageShapes(editor, selectedSvgImages, svgPatch, {
+				clearChannelOverrides,
+			})
+		}
+	}
+
+	const handleSelectPart = (part: SvgColorPart | VectorColorPartItem | null) => {
+		if (!part) {
+			setActivePartId(null)
+			lockedVectorTargetRef.current = null
+			return
+		}
+		setActivePartId(part.id)
+		if ('shapeIds' in part && (part.kind === 'fill' || part.kind === 'stroke')) {
+			lockedVectorTargetRef.current = {
+				partId: part.id,
+				kind: part.kind,
+				shapeIds: [...part.shapeIds],
+			}
+		} else {
+			lockedVectorTargetRef.current = null
+		}
+	}
+
+	const handleChangePartColor = (part: SvgColorPart | VectorColorPartItem, hex: string) => {
+		const normalized = hex.toUpperCase()
+		clearHoverPreview()
+
+		if ('shapeIds' in part) {
+			const isColorBucket = part.id.startsWith('fill:') || part.id.startsWith('stroke:')
+			const locked = lockedVectorTargetRef.current
+			const targetIds =
+				locked && locked.partId === part.id ? locked.shapeIds : part.shapeIds
+			const propPatch: Partial<PenStyle> =
+				part.kind === 'stroke'
+					? { stroke: normalized, strokeEnabled: true }
+					: { fill: normalized, fillEnabled: true }
+			const targets = targetIds
+				.map((id) => selectedVectors.find((s) => s.id === id))
+				.filter((s): s is VectorPathShape => !!s)
+			if (isColorBucket && (part.kind === 'fill' || part.kind === 'stroke')) {
+				const nextId = `${part.kind}:${normalized}`
+				lockedVectorTargetRef.current = {
+					partId: nextId,
+					kind: part.kind,
+					shapeIds: [...targetIds],
+				}
+				if (activePartId === part.id) {
+					setActivePartId(nextId)
+				}
+			}
+			if (targets.length > 0) {
+				editor.updateShapes(
+					targets.map((s) => ({ id: s.id, type: VECTOR_PATH_TYPE, props: propPatch }))
+				)
+			}
+			return
+		}
+
+		if (!hasSvgImages) return
+		if (part.id.startsWith('el:')) {
+			const elKey = part.id.slice(3) // e.g. "2:fill"
+			void applyRecolorToSvgImageShapes(editor, selectedSvgImages, {
+				elementOverrides: { [elKey]: normalized },
+			})
+		} else {
+			void applyRecolorToSvgImageShapes(editor, selectedSvgImages, {
+				colorOverrides: { [part.id]: normalized },
+			})
+		}
+	}
+
+	const handleTogglePartEnabled = (part: SvgColorPart | VectorColorPartItem, enabled: boolean) => {
+		clearHoverPreview()
+
+		if ('shapeIds' in part) {
+			const propPatch: Partial<PenStyle> =
+				part.kind === 'stroke'
+					? { strokeEnabled: enabled }
+					: { fillEnabled: enabled }
+			const targets = part.shapeIds
+				.map((id) => selectedVectors.find((s) => s.id === id))
+				.filter((s): s is VectorPathShape => !!s)
+			if (targets.length > 0) {
+				editor.updateShapes(
+					targets.map((s) => ({ id: s.id, type: VECTOR_PATH_TYPE, props: propPatch }))
+				)
+			}
+			return
+		}
+
+		if (!hasSvgImages || !part.id.startsWith('el:')) return
+		const elKey = part.id.slice(3)
+		const fallbackHex = HEX.test(part.currentColor)
+			? part.currentColor.toUpperCase()
+			: part.kind === 'stroke'
+				? style.stroke.toUpperCase()
+				: style.fill.toUpperCase()
+		void applyRecolorToSvgImageShapes(editor, selectedSvgImages, {
+			elementOverrides: { [elKey]: enabled ? fallbackHex : 'none' },
+		})
+	}
+
+	const handleResetPart = (part: SvgColorPart | VectorColorPartItem) => {
+		if ('shapeIds' in part || !hasSvgImages) return
+		clearHoverPreview()
+		if (part.id.startsWith('el:')) {
+			void applyRecolorToSvgImageShapes(
+				editor,
+				selectedSvgImages,
+				{},
+				{ removeElementKey: part.id.slice(3) }
+			)
+		} else {
+			void applyRecolorToSvgImageShapes(
+				editor,
+				selectedSvgImages,
+				{},
+				{ removeColorKey: part.id }
+			)
+		}
+	}
+
+	const handleHoverPart = (part: SvgColorPart | VectorColorPartItem | null) => {
+		clearHoverPreview()
+		if (!part) return
+
+		if ('shapeIds' in part) {
+			const targetSet = new Set(part.shapeIds)
+			const prevOpacities: Array<{ el: HTMLElement; opacity: string }> = []
+			for (const shape of selectedVectors) {
+				if (targetSet.has(shape.id)) continue
+				const domEl = document.querySelector(`[data-shape-id="${shape.id}"]`) as HTMLElement | null
+				if (domEl) {
+					prevOpacities.push({ el: domEl, opacity: domEl.style.opacity })
+					domEl.style.opacity = '0.18'
+				}
+			}
+			restoreHoverPreviewRef.current = () => {
+				for (const item of prevOpacities) {
+					item.el.style.opacity = item.opacity
+				}
+			}
+			return
+		}
+
+		if (isSvgOnlySelection && primaryOriginalSvg && primarySvgAsset) {
+			const previewUrl = renderSvgHighlightPreview(
+				primaryOriginalSvg,
+				primarySvgMetaStyle,
+				part.elementIndices
+			)
+			if (!previewUrl) return
+			const prevSrcs: Array<{ img: HTMLImageElement; src: string }> = []
+			for (const shape of selectedSvgImages) {
+				const img = document.querySelector(
+					`[data-shape-id="${shape.id}"] img`
+				) as HTMLImageElement | null
+				if (img) {
+					prevSrcs.push({ img, src: img.src })
+					img.src = previewUrl
+				}
+			}
+			restoreHoverPreviewRef.current = () => {
+				for (const item of prevSrcs) {
+					item.img.src = item.src
+				}
+			}
 		}
 	}
 
@@ -476,6 +1113,8 @@ export function VectorPropertiesPanel({ isMobile }: { isMobile?: boolean }) {
 
 	const resetSvgColors = () => {
 		if (!hasSvgImages) return
+		clearHoverPreview()
+		setActivePartId(null)
 		void applyRecolorToSvgImageShapes(editor, selectedSvgImages, {}, { reset: true })
 	}
 
@@ -516,11 +1155,14 @@ export function VectorPropertiesPanel({ isMobile }: { isMobile?: boolean }) {
 				width: 244,
 				maxWidth: 260,
 				padding: 12,
+				boxSizing: 'border-box',
 				display: 'flex',
 				flexDirection: 'column',
 				gap: 10,
 				maxHeight: 'calc(100vh - 120px)',
 				overflowY: 'auto',
+				overflowX: 'hidden',
+				scrollbarGutter: 'stable',
 				fontFamily: 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
 				fontSize: 12,
 				color: 'var(--tl-color-text, #1d1d1d)',
@@ -554,6 +1196,26 @@ export function VectorPropertiesPanel({ isMobile }: { isMobile?: boolean }) {
 					{badgeText}
 				</span>
 			</div>
+
+			{/* Recolorisation individuelle par couleur ou par élément */}
+			{showPartsSection && (
+				<SvgPartsColorSection
+					mode={partMode}
+					onModeChange={(nextMode) => {
+						clearHoverPreview()
+						setPartMode(nextMode)
+						setActivePartId(null)
+						lockedVectorTargetRef.current = null
+					}}
+					parts={activePartsList}
+					activePartId={activePartId}
+					onSelectPart={handleSelectPart}
+					onChangePartColor={handleChangePartColor}
+					onTogglePartEnabled={handleTogglePartEnabled}
+					onResetPart={isSvgOnlySelection ? handleResetPart : undefined}
+					onHoverPart={handleHoverPart}
+				/>
+			)}
 
 			{/* Section Contour */}
 			<CollapsibleSection

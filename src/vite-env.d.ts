@@ -18,3 +18,37 @@ declare module 'svgpath' {
 	function svgpath(path: string): SvgPath
 	export default svgpath
 }
+
+interface ElectronOpenTldrResult {
+	canceled: boolean
+	filePath?: string
+	fileName?: string
+	content?: string
+	error?: string
+}
+
+interface ElectronSaveTldrPayload {
+	filePath?: string | null
+	suggestedName?: string
+	content: string
+	forceSaveAs?: boolean
+}
+
+interface ElectronSaveTldrResult {
+	canceled: boolean
+	filePath?: string
+	fileName?: string
+	error?: string
+}
+
+interface ElectronAPI {
+	isElectron: boolean
+	openNewWindow(sessionId?: string): Promise<{ ok: boolean; sessionId: string }>
+	openTldrFile(): Promise<ElectronOpenTldrResult>
+	saveTldrFile(payload: ElectronSaveTldrPayload): Promise<ElectronSaveTldrResult>
+	writeClipboardText(text: string): Promise<boolean>
+}
+
+interface Window {
+	electronAPI?: ElectronAPI
+}
