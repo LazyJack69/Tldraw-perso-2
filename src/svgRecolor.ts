@@ -6,6 +6,7 @@ import {
 	type TLImageAsset,
 	type TLImageShape,
 	type TLShape,
+	createShapeId,
 } from 'tldraw'
 import type { LineCap, LineJoin } from './vectorPath'
 
@@ -2369,4 +2370,96 @@ export async function applyRecolorToSvgImageShapes(
 			])
 		}
 	}
+}
+
+/**
+ * Shared SVG normalization and insertion pipeline used by file imports, drag-and-drop,
+ * clipboard paste, and the built-in Icon Library.
+ * Creates an editable `TLImageShape` storing `originalSvg` + `svgStyle` in `asset.meta`
+ * so the `Éléments` tab, `Couleurs` tab, and Paint Bucket tool work immediately.
+ */
+export function createEditableSvgImageShape(
+	editor: Editor,
+	svgText: string,
+	opts?: {
+		point?: { x: number; y: number }
+		name?: string
+		minDisplaySize?: number
+	}
+): boolean {
+	const normalized = ensureSvgXmlns(svgText)
+	const parsed = new DOMParser().parseFromString(normalized, 'image/svg+xml')
+	const root = parsed.documentElement
+	if (!root || parsed.querySelector('parsererror') || root.tagName.toLowerCase() !== 'svg') {
+		return false
+	}
+	sanitizeSvgElement(root)
+
+	const rawW = (root.getAttribute('width') ?? '').trim()
+	const rawH = (root.getAttribute('height') ?? '').trim()
+	let width = rawW && !rawW.endsWith('%') ? parseFloat(rawW) : NaN
+	let height = rawH && !rawH.endsWith('%') ? parseFloat(rawH) : NaN
+
+	const viewBoxAttr = root.getAttribute('viewBox')
+	if (!(Number.isFinite(width) && width > 0 && Number.isFinite(height) && height > 0) && viewBoxAttr) {
+		const parts = viewBoxAttr.trim().split(/[\s,]+/).map(Number)
+		if (parts.length === 4 && parts[2] > 0 && parts[3] > 0) {
+			width = parts[2]
+			height = parts[3]
+		}
+	}
+	if (!(Number.isFinite(width) && width > 0 && Number.isFinite(height) && height > 0)) {
+		width = 200
+		height = 200
+	}
+
+	if (opts?.minDisplaySize && Math.max(width, height) < opts.minDisplaySize) {
+		const scale = opts.minDisplaySize / Math.max(width, height)
+		width = round2(width * scale)
+		height = round2(height * scale)
+	}
+
+	const serialized = new XMLSerializer().serializeToString(root)
+	const src = encodeSvgDataUrl(serialized)
+	const assetId = AssetRecordType.createId()
+	const shapeId = createShapeId()
+	const center = opts?.point ?? editor.getViewportPageBounds().center
+
+	cacheOriginalSvg(assetId, serialized)
+
+	editor.markHistoryStoppingPoint('import-svg-image')
+	editor.run(() => {
+		editor.createAssets([
+			{
+				id: assetId,
+				type: 'image',
+				typeName: 'asset',
+				props: {
+					name: opts?.name ?? 'imported.svg',
+					src,
+					w: width,
+					h: height,
+					mimeType: 'image/svg+xml',
+					isAnimated: false,
+				},
+				meta: {
+					originalSvg: serialized,
+					svgStyle: {},
+				},
+			},
+		])
+		editor.createShape({
+			id: shapeId,
+			type: 'image',
+			x: center.x - width / 2,
+			y: center.y - height / 2,
+			props: {
+				assetId,
+				w: width,
+				h: height,
+			},
+		})
+		editor.select(shapeId)
+	})
+	return true
 }

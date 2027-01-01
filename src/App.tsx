@@ -1,7 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
-	AssetRecordType,
-	createShapeId,
 	DefaultColorStyle,
 	DefaultMainMenu,
 	defaultHandleExternalSvgTextContent,
@@ -51,7 +49,7 @@ import { TestModeConsole } from './TestModeConsole'
 import { isTestModeFlagActive, logDiagnostic } from './debugLogger'
 import { exportVectorSvg } from './svgExport'
 import { importSvgText, isSvgMarkup } from './svgImport'
-import { cacheOriginalSvg, encodeSvgDataUrl, ensureSvgXmlns, sanitizeSvgElement } from './svgRecolor'
+import { createEditableSvgImageShape, ensureSvgXmlns } from './svgRecolor'
 import { PenTool, VECTOR_PATH_TYPE, VectorPathShapeUtil, penStyle } from './vectorPath'
 
 // Définis en dehors du composant pour ne pas être recréés à chaque affichage
@@ -299,82 +297,6 @@ async function writeTextToClipboard(textOrPromise: string | Promise<string>): Pr
 	}
 
 	return { ok: copyTextWithExecCommand(text), text }
-}
-
-function createEditableSvgImageShape(
-	editor: Editor,
-	svgText: string,
-	opts?: { point?: { x: number; y: number }; name?: string }
-): boolean {
-	const normalized = ensureSvgXmlns(svgText)
-	const parsed = new DOMParser().parseFromString(normalized, 'image/svg+xml')
-	const root = parsed.documentElement
-	if (!root || parsed.querySelector('parsererror') || root.tagName.toLowerCase() !== 'svg') {
-		return false
-	}
-	sanitizeSvgElement(root)
-
-	const rawW = (root.getAttribute('width') ?? '').trim()
-	const rawH = (root.getAttribute('height') ?? '').trim()
-	let width = rawW && !rawW.endsWith('%') ? parseFloat(rawW) : NaN
-	let height = rawH && !rawH.endsWith('%') ? parseFloat(rawH) : NaN
-
-	const viewBoxAttr = root.getAttribute('viewBox')
-	if (!(Number.isFinite(width) && width > 0 && Number.isFinite(height) && height > 0) && viewBoxAttr) {
-		const parts = viewBoxAttr.trim().split(/[\s,]+/).map(Number)
-		if (parts.length === 4 && parts[2] > 0 && parts[3] > 0) {
-			width = parts[2]
-			height = parts[3]
-		}
-	}
-	if (!(Number.isFinite(width) && width > 0 && Number.isFinite(height) && height > 0)) {
-		width = 200
-		height = 200
-	}
-
-	const serialized = new XMLSerializer().serializeToString(root)
-	const src = encodeSvgDataUrl(serialized)
-	const assetId = AssetRecordType.createId()
-	const shapeId = createShapeId()
-	const center = opts?.point ?? editor.getViewportPageBounds().center
-
-	cacheOriginalSvg(assetId, serialized)
-
-	editor.markHistoryStoppingPoint('import-svg-image')
-	editor.run(() => {
-		editor.createAssets([
-			{
-				id: assetId,
-				type: 'image',
-				typeName: 'asset',
-				props: {
-					name: opts?.name ?? 'imported.svg',
-					src,
-					w: width,
-					h: height,
-					mimeType: 'image/svg+xml',
-					isAnimated: false,
-				},
-				meta: {
-					originalSvg: serialized,
-					svgStyle: {},
-				},
-			},
-		])
-		editor.createShape({
-			id: shapeId,
-			type: 'image',
-			x: center.x - width / 2,
-			y: center.y - height / 2,
-			props: {
-				assetId,
-				w: width,
-				h: height,
-			},
-		})
-		editor.select(shapeId)
-	})
-	return true
 }
 
 function hasComplexSvgElements(svgText: string): boolean {
