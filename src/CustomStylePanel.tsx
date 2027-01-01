@@ -14,8 +14,6 @@ import {
 	useEditor,
 	useValue,
 } from 'tldraw'
-import { ICON_LIBRARY, type LibraryIcon } from './data/iconLibrary'
-import { logDiagnostic } from './debugLogger'
 import { IconLibrary } from './iconLibrary'
 import {
 	countPaintBucketFills,
@@ -28,8 +26,6 @@ import {
 	type SvgPaintInfo,
 	type SvgRecolorOptions,
 	applyRecolorToSvgImageShapes,
-	createEditableSvgImageShape,
-	encodeSvgDataUrl,
 	extractSvgColorParts,
 	getOriginalSvgForAsset,
 	getOriginalSvgForAssetSync,
@@ -1620,9 +1616,6 @@ export function VectorPropertiesPanel({ isMobile }: { isMobile?: boolean }) {
 			</>
 			)}
 
-			{/* Bibliothèque d'icônes intégrée */}
-			<BuiltInIconLibrarySection />
-
 			{/* Bibliothèque de tampons / icônes (affichée quand l'outil tampon est actif ou toujours accessible) */}
 			{isStampTool ? (
 				<div
@@ -1655,100 +1648,6 @@ export function VectorPropertiesPanel({ isMobile }: { isMobile?: boolean }) {
 	)
 }
 
-function BuiltInIconLibrarySection() {
-	const editor = useEditor()
-
-	const handleInsertIcon = (icon: LibraryIcon) => {
-		const inserted = createEditableSvgImageShape(editor, icon.svg, {
-			name: `${icon.id}.svg`,
-			minDisplaySize: 120,
-		})
-		logDiagnostic('svg', inserted ? 'event' : 'warn', `Bibliothèque d'icônes : ${icon.id}`, {
-			id: icon.id,
-			label: icon.label,
-			inserted,
-		})
-	}
-
-	return (
-		<details
-			style={{
-				padding: '4px 8px',
-				borderRadius: 'var(--tl-radius-2, 6px)',
-				background: 'var(--tl-color-muted-2, rgba(128, 128, 128, 0.04))',
-				fontSize: 11,
-			}}
-		>
-			<summary style={{ cursor: 'pointer', fontWeight: 600, padding: '4px 0' }}>
-				Bibliothèque d’icônes
-			</summary>
-			{ICON_LIBRARY.length === 0 ? (
-				<div style={{ marginTop: 6, paddingBottom: 4, opacity: 0.65, fontSize: 10 }}>
-					Aucune icône dans la bibliothèque.
-				</div>
-			) : (
-				<div
-					style={{
-						marginTop: 8,
-						marginBottom: 4,
-						display: 'grid',
-						gridTemplateColumns: 'repeat(3, minmax(0, 1fr))',
-						gap: 6,
-					}}
-				>
-					{ICON_LIBRARY.map((icon) => (
-						<button
-							key={icon.id}
-							type="button"
-							title={`Ajouter « ${icon.label} » depuis la bibliothèque`}
-							onClick={() => handleInsertIcon(icon)}
-							style={{
-								display: 'flex',
-								flexDirection: 'column',
-								alignItems: 'center',
-								justifyContent: 'center',
-								gap: 4,
-								padding: '6px 4px',
-								borderRadius: 'var(--tl-radius-2, 6px)',
-								border: '1px solid var(--tl-color-divider, rgba(128, 128, 128, 0.25))',
-								background: 'var(--tl-color-panel, #ffffff)',
-								color: 'inherit',
-								cursor: 'pointer',
-								minWidth: 0,
-							}}
-						>
-							<img
-								src={encodeSvgDataUrl(icon.svg)}
-								alt={icon.label}
-								draggable={false}
-								style={{
-									width: 36,
-									height: 36,
-									objectFit: 'contain',
-									pointerEvents: 'none',
-								}}
-							/>
-							<span
-								style={{
-									fontSize: 9,
-									lineHeight: 1.2,
-									maxWidth: '100%',
-									overflow: 'hidden',
-									textOverflow: 'ellipsis',
-									whiteSpace: 'nowrap',
-									opacity: 0.85,
-								}}
-							>
-								{icon.label}
-							</span>
-						</button>
-					))}
-				</div>
-			)}
-		</details>
-	)
-}
-
 // Composant StylePanel dynamique qui bascule automatiquement entre le panneau Tldraw natif
 // et le panneau de réglages personnalisés selon l'outil ou le tracé sélectionné
 export const CustomStylePanel = memo(function CustomStylePanel(props: TLUiStylePanelProps) {
@@ -1759,29 +1658,5 @@ export const CustomStylePanel = memo(function CustomStylePanel(props: TLUiStyleP
 		return <VectorPropertiesPanel isMobile={props.isMobile} />
 	}
 
-	return (
-		<div style={{ display: 'flex', flexDirection: 'column', gap: 8, alignItems: 'flex-end' }}>
-			<DefaultStylePanel {...props} />
-			<div
-				className="tlui-style-panel tlui-style-panel__wrapper"
-				style={{
-					width: 244,
-					maxWidth: 260,
-					padding: '6px 8px',
-					boxSizing: 'border-box',
-					fontFamily:
-						'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
-					fontSize: 11,
-					color: 'var(--tl-color-text, #1d1d1d)',
-					background: 'var(--tl-color-panel, #ffffff)',
-					borderRadius: 'var(--tl-radius-3, 9px)',
-					boxShadow: 'var(--tl-shadow-2, 0 2px 8px rgba(0, 0, 0, 0.08))',
-					pointerEvents: 'all',
-				}}
-				onPointerDown={(e) => e.stopPropagation()}
-			>
-				<BuiltInIconLibrarySection />
-			</div>
-		</div>
-	)
+	return <DefaultStylePanel {...props} />
 })

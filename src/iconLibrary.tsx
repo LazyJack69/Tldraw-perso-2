@@ -10,6 +10,7 @@ import {
 	ReorderMenuSubmenu,
 	SelectAllMenuItem,
 	type TLContent,
+	type TLShape,
 	type TLUiContextMenuProps,
 	TldrawUiMenuGroup,
 	TldrawUiMenuItem,
@@ -17,6 +18,7 @@ import {
 	useEditor,
 	useValue,
 } from 'tldraw'
+import { triggerSaveSelectionToIcons, validateAndPrepareSvg } from './data/iconLibrary'
 import { exportVectorSvg } from './svgExport'
 import { VECTOR_PATH_TYPE } from './vectorPath'
 
@@ -118,23 +120,86 @@ function useCanSaveIcon(editor: Editor) {
 	)
 }
 
-// Menu du clic droit : « Enregistrer comme icône » + Modifier + « Exporter en tant que... » (SVG/PNG/transparence) + Copier + Tout sélectionner
+// Exporte n'importe quelle sélection (dessin, forme, SVG importé, groupe) en SVG transparent propre
+export async function exportSelectionAsCleanSvg(
+	editor: Editor
+): Promise<{ ok: true; svg: string; viewBox: string } | { ok: false; error: string }> {
+	const selectedIds = editor.getSelectedShapeIds()
+	if (selectedIds.length === 0) {
+		return {
+			ok: false,
+			error: 'Sélectionne d’abord un dessin, une forme ou un groupe à ajouter aux icônes.',
+		}
+	}
+
+	const scopeIds = editor.getShapeAndDescendantIds(selectedIds)
+	let hasVectorLeaf = false
+	let hasNonVectorLeaf = false
+	for (const id of scopeIds) {
+		const shape: TLShape | undefined = editor.getShape(id)
+		if (!shape || shape.type === 'group') continue
+		if (shape.type === VECTOR_PATH_TYPE) {
+			hasVectorLeaf = true
+		} else {
+			hasNonVectorLeaf = true
+			break
+		}
+	}
+
+	let rawSvg = ''
+	try {
+		if (hasVectorLeaf && !hasNonVectorLeaf) {
+			rawSvg = exportVectorSvg(editor, selectedIds, { background: false }) ?? ''
+		}
+		if (!rawSvg) {
+			const result = await editor.getSvgString(selectedIds, { background: false })
+			rawSvg = result?.svg ?? ''
+		}
+	} catch (err) {
+		const detail = err instanceof Error ? err.message : String(err)
+		return {
+			ok: false,
+			error: `Impossible d'exporter la sélection en SVG : ${detail}`,
+		}
+	}
+
+	if (!rawSvg.trim()) {
+		return {
+			ok: false,
+			error: 'La sélection ne produit aucun SVG exploitable.',
+		}
+	}
+
+	return validateAndPrepareSvg(rawSvg)
+}
+
+// Menu du clic droit : « Ajouter aux icônes » (toute sélection) + « Enregistrer comme tampon » (tracés vectoriels)
 export function IconContextMenu(props: TLUiContextMenuProps) {
 	const editor = useEditor()
-	const canSave = useCanSaveIcon(editor)
+	const hasSelection = useValue('hasSelection', () => editor.getSelectedShapeIds().length > 0, [editor])
+	const canSaveStamp = useCanSaveIcon(editor)
 	const hasShapes = useValue('hasShapes', () => editor.getCurrentPageShapeIds().size > 0, [editor])
 
 	return (
 		<DefaultContextMenu {...props}>
-			{canSave && (
+			{hasSelection && (
 				<TldrawUiMenuGroup id="save-icon-group">
 					<TldrawUiMenuItem
-						id="save-icon"
-						label="Enregistrer comme icône"
+						id="add-to-icons"
+						label="Ajouter aux icônes"
 						onSelect={() => {
-							if (saveSelectionAsIcon(editor) === 'full') window.alert(FULL_MESSAGE)
+							triggerSaveSelectionToIcons()
 						}}
 					/>
+					{canSaveStamp && (
+						<TldrawUiMenuItem
+							id="save-stamp"
+							label="Enregistrer comme tampon"
+							onSelect={() => {
+								if (saveSelectionAsIcon(editor) === 'full') window.alert(FULL_MESSAGE)
+							}}
+						/>
+					)}
 				</TldrawUiMenuGroup>
 			)}
 			<TldrawUiMenuGroup id="modify">

@@ -42,10 +42,20 @@ import { ArrowTool, ClassicBrushTool, HighlighterTool, QuillTool, StabiloTool, S
 import { CustomPageMenu } from './CustomPageMenu'
 import { CustomStylePanel } from './CustomStylePanel'
 import { CustomToolbar } from './CustomToolbar'
-import { IconContextMenu } from './iconLibrary'
+import { IconContextMenu, exportSelectionAsCleanSvg } from './iconLibrary'
+import { IconLibraryModal, SaveIconModal } from './IconLibraryModal'
 import { PaintBucketTool } from './paintBucket'
 import { type PendingSvgImport, SvgImportModal } from './SvgImportModal'
 import { TestModeConsole } from './TestModeConsole'
+import {
+	type LibraryIcon,
+	addCustomIcon,
+	customIconsAtom,
+	deleteCustomIcon,
+	getAllLibraryIcons,
+	getNextCustomIconLabel,
+	registerSaveSelectionToIconsHandler,
+} from './data/iconLibrary'
 import { isTestModeFlagActive, logDiagnostic } from './debugLogger'
 import { exportVectorSvg } from './svgExport'
 import { importSvgText, isSvgMarkup } from './svgImport'
@@ -514,7 +524,111 @@ function App() {
 	const [testMode, setTestMode] = useState<boolean>(() => isTestModeFlagActive())
 	const [pendingSvgQueue, setPendingSvgQueue] = useState<PendingSvgImport[]>([])
 	const svgQueueIdRef = useRef(1)
+	const [iconLibraryOpen, setIconLibraryOpen] = useState(false)
+	const [iconLibraryHasSelection, setIconLibraryHasSelection] = useState(false)
+	const [saveIconDraft, setSaveIconDraft] = useState<{
+		svg: string
+		viewBox: string
+		defaultLabel: string
+		error?: string
+	} | null>(null)
+	const customLibraryIcons = useValue('customLibraryIcons', () => customIconsAtom.get(), [])
+	const mergedLibraryIcons = useMemo(
+		() => getAllLibraryIcons(customLibraryIcons),
+		[customLibraryIcons]
+	)
 	const tldrawLicenseKey = (import.meta.env.VITE_TLDRAW_LICENSE_KEY as string | undefined)?.trim() || undefined
+
+	const handleOpenIconLibrary = useCallback(() => {
+		const editor = editorRef.current
+		setIconLibraryHasSelection(Boolean(editor && editor.getSelectedShapeIds().length > 0))
+		setIconLibraryOpen(true)
+	}, [])
+
+	const handleSelectLibraryIcon = useCallback((icon: LibraryIcon) => {
+		const editor = editorRef.current
+		if (!editor) {
+			setNotice("Éditeur non prêt : impossible d'insérer l'icône.")
+			return
+		}
+		const inserted = createEditableSvgImageShape(editor, icon.svg, {
+			name: `${icon.id}.svg`,
+			minDisplaySize: 120,
+		})
+		logDiagnostic('svg', inserted ? 'event' : 'warn', `Bibliothèque d'icônes : ${icon.id}`, {
+			id: icon.id,
+			label: icon.label,
+			isCustom: Boolean(icon.isCustom),
+			inserted,
+		})
+		if (inserted) {
+			setIconLibraryOpen(false)
+			setNotice(`Icône « ${icon.label} » insérée.`)
+		} else {
+			setNotice(`Impossible d'insérer l'icône « ${icon.label} ».`)
+		}
+	}, [])
+
+	const handleDeleteCustomLibraryIcon = useCallback((icon: LibraryIcon) => {
+		const res = deleteCustomIcon(icon.id)
+		if (res.ok) {
+			logDiagnostic('svg', 'event', `Icône personnalisée supprimée : ${icon.id}`, { label: icon.label })
+			setNotice(`Icône « ${icon.label} » supprimée.`)
+		} else {
+			logDiagnostic('svg', 'error', `Échec suppression icône : ${icon.id}`, res.error)
+			setNotice(res.error)
+		}
+	}, [])
+
+	const handleRequestAddSelectionToIcons = useCallback(() => {
+		const editor = editorRef.current
+		if (!editor) {
+			setNotice("Éditeur non prêt : impossible d'ajouter aux icônes.")
+			return
+		}
+		void exportSelectionAsCleanSvg(editor).then((result) => {
+			if (!result.ok) {
+				logDiagnostic('svg', 'warn', 'Échec export « Ajouter aux icônes »', result.error)
+				setNotice(result.error)
+				return
+			}
+			setIconLibraryOpen(false)
+			setSaveIconDraft({
+				svg: result.svg,
+				viewBox: result.viewBox,
+				defaultLabel: getNextCustomIconLabel(),
+			})
+		})
+	}, [])
+
+	const handleConfirmSaveIcon = useCallback(
+		(label: string) => {
+			if (!saveIconDraft) return
+			const saved = addCustomIcon({
+				label,
+				viewBox: saveIconDraft.viewBox,
+				svg: saveIconDraft.svg,
+			})
+			if (!saved.ok) {
+				logDiagnostic('svg', 'error', 'Échec sauvegarde icône personnalisée', saved.error)
+				setSaveIconDraft((prev) => (prev ? { ...prev, error: saved.error } : null))
+				setNotice(saved.error)
+				return
+			}
+			logDiagnostic('svg', 'event', `Icône ajoutée : ${saved.icon.label}`, {
+				id: saved.icon.id,
+				viewBox: saved.icon.viewBox,
+			})
+			setSaveIconDraft(null)
+			setNotice(`Icône « ${saved.icon.label} » ajoutée à la bibliothèque !`)
+		},
+		[saveIconDraft]
+	)
+
+	useEffect(() => {
+		registerSaveSelectionToIconsHandler(handleRequestAddSelectionToIcons)
+		return () => registerSaveSelectionToIconsHandler(null)
+	}, [handleRequestAddSelectionToIcons])
 
 	const enqueueSvgImport = useCallback(
 		(entry: Omit<PendingSvgImport, 'id'>) => {
@@ -1406,6 +1520,11 @@ function App() {
 						onSelect={handleNewWindow}
 					/>
 					<TldrawUiMenuItem id="open-file" label="Open" onSelect={triggerOpenFile} />
+					<TldrawUiMenuItem
+						id="import-from-icons"
+						label="Importer depuis les icônes"
+						onSelect={handleOpenIconLibrary}
+					/>
 					<TldrawUiMenuItem id="save-file" label="Save" kbd="cmd+s,ctrl+s" onSelect={handleSave} />
 					<TldrawUiMenuItem
 						id="save-file-as"
@@ -1421,7 +1540,16 @@ function App() {
 				<CustomPreferencesGroup testMode={testMode} onToggleTestMode={toggleTestMode} />
 			</DefaultMainMenu>
 		)
-	}, [handleNew, handleNewWindow, triggerOpenFile, handleSave, handleSaveAs, testMode, toggleTestMode])
+	}, [
+		handleNew,
+		handleNewWindow,
+		triggerOpenFile,
+		handleOpenIconLibrary,
+		handleSave,
+		handleSaveAs,
+		testMode,
+		toggleTestMode,
+	])
 
 	// Configuration des composants : Toolbar personnalisée avec outils groupés, Panneau de style et Menu des pages
 	const components: TLComponents = useMemo(
@@ -1894,6 +2022,26 @@ function App() {
 						void handleConfirmSvgImport(pendingSvgQueue[0], svgText, mode)
 					}}
 					onCancel={() => handleCancelSvgImport(pendingSvgQueue[0])}
+				/>
+			)}
+			{iconLibraryOpen && (
+				<IconLibraryModal
+					icons={mergedLibraryIcons}
+					hasSelection={iconLibraryHasSelection}
+					onSelectIcon={handleSelectLibraryIcon}
+					onDeleteCustomIcon={handleDeleteCustomLibraryIcon}
+					onAddSelection={handleRequestAddSelectionToIcons}
+					onClose={() => setIconLibraryOpen(false)}
+				/>
+			)}
+			{saveIconDraft && (
+				<SaveIconModal
+					svg={saveIconDraft.svg}
+					viewBox={saveIconDraft.viewBox}
+					defaultLabel={saveIconDraft.defaultLabel}
+					error={saveIconDraft.error}
+					onConfirm={handleConfirmSaveIcon}
+					onCancel={() => setSaveIconDraft(null)}
 				/>
 			)}
 		</div>
