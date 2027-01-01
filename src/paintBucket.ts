@@ -21,6 +21,26 @@ export interface PaintBucketStyle {
 	contiguous: boolean
 }
 
+export interface PaintBucketFillLayer {
+	id: TLShapeId
+	targetShapeId: TLShapeId | undefined
+	color: string
+	opacity: number
+	tolerance: number
+	bleed: number
+	contiguous: boolean
+	isExterior: boolean
+	borderPixels: number
+	hidden: boolean
+}
+
+export interface BackgroundRemovalResult {
+	removedLayers: number
+	cleanedLayers: number
+	removedPixels: number
+	cleanedEdgePixels: number
+}
+
 export const paintBucketStyle = atom<PaintBucketStyle>('paintBucketStyle', {
 	color: '#4DABF7',
 	opacity: 1,
@@ -76,7 +96,7 @@ export function computeFloodFillLayer(
 	seedX: number,
 	seedY: number,
 	options: PaintBucketStyle
-): { output: ImageData; filledPixels: number } {
+): { output: ImageData; filledPixels: number; isExterior: boolean; borderPixels: number } {
 	const { width, height, data } = sourceData
 	const sx = Math.max(0, Math.min(width - 1, Math.round(seedX)))
 	const sy = Math.max(0, Math.min(height - 1, Math.round(seedY)))
@@ -185,9 +205,166 @@ export function computeFloodFillLayer(
 		out[o + 3] = Math.round(fa * w)
 	}
 
+	let borderPixels = 0
+	for (let x = 0; x < width; x++) {
+		if (mask[x]) borderPixels++
+		if (height > 1 && mask[(height - 1) * width + x]) borderPixels++
+	}
+	for (let y = 1; y < height - 1; y++) {
+		if (mask[y * width]) borderPixels++
+		if (width > 1 && mask[y * width + (width - 1)]) borderPixels++
+	}
+
 	return {
 		output: new ImageData(out, width, height),
 		filledPixels,
+		isExterior: borderPixels > 0,
+		borderPixels,
+	}
+}
+
+function rgbDistance(
+	data: Uint8ClampedArray,
+	idx: number,
+	tr: number,
+	tg: number,
+	tb: number
+): number {
+	const dr = data[idx] - tr
+	const dg = data[idx + 1] - tg
+	const db = data[idx + 2] - tb
+	return Math.sqrt(dr * dr + dg * dg + db * db)
+}
+
+/**
+ * Remove an exterior background color starting from all 4 canvas borders and apply
+ * a 2-pass anti-alias / color-bleed decontamination cleanup along the outer stroke edge,
+ * leaving interior regions untouched.
+ */
+export function stripExteriorColorWithHaloCleanup(
+	sourceData: ImageData,
+	bgHex: string,
+	tolerance: number
+): {
+	output: ImageData
+	removedPixels: number
+	cleanedEdgePixels: number
+	remainingOpaquePixels: number
+} {
+	const { width, height, data } = sourceData
+	const total = width * height
+	const [br, bg, bb] = hexToRgba(bgHex, 1)
+	const maxDist = Math.max(12, tolerance * 2.1)
+	const edgeMaxDist = Math.max(maxDist * 1.95, 110)
+
+	const removedMask = new Uint8Array(total)
+	const stack = new Int32Array(total)
+	let sp = 0
+	let removedPixels = 0
+
+	const trySeed = (idx: number) => {
+		if (removedMask[idx]) return
+		const o = idx * 4
+		const a = data[o + 3]
+		if (a <= 12 || rgbDistance(data, o, br, bg, bb) <= maxDist) {
+			removedMask[idx] = 1
+			stack[sp++] = idx
+		}
+	}
+
+	for (let x = 0; x < width; x++) {
+		trySeed(x)
+		if (height > 1) trySeed((height - 1) * width + x)
+	}
+	for (let y = 1; y < height - 1; y++) {
+		trySeed(y * width)
+		if (width > 1) trySeed(y * width + (width - 1))
+	}
+
+	while (sp > 0) {
+		const idx = stack[--sp]
+		const o = idx * 4
+		if (data[o + 3] > 0) removedPixels++
+
+		const x = idx % width
+		const y = (idx - x) / width
+
+		if (x > 0) trySeed(idx - 1)
+		if (x + 1 < width) trySeed(idx + 1)
+		if (y > 0) trySeed(idx - width)
+		if (y + 1 < height) trySeed(idx + width)
+	}
+
+	const out = new Uint8ClampedArray(data)
+	for (let i = 0; i < total; i++) {
+		if (removedMask[i]) {
+			const o = i * 4
+			out[o] = 0
+			out[o + 1] = 0
+			out[o + 2] = 0
+			out[o + 3] = 0
+		}
+	}
+
+	// Anti-alias & bleed halo cleanup along surviving border pixels (2 rings)
+	let cleanedEdgePixels = 0
+	let frontier = new Uint8Array(removedMask)
+	for (let step = 0; step < 2; step++) {
+		const nextFrontier = new Uint8Array(total)
+		for (let y = 0; y < height; y++) {
+			for (let x = 0; x < width; x++) {
+				const idx = y * width + x
+				if (removedMask[idx]) continue
+				const o = idx * 4
+				const a = out[o + 3]
+				if (a === 0) continue
+
+				const touchesRemoved =
+					(x > 0 && frontier[idx - 1]) ||
+					(x + 1 < width && frontier[idx + 1]) ||
+					(y > 0 && frontier[idx - width]) ||
+					(y + 1 < height && frontier[idx + width])
+				if (!touchesRemoved) continue
+
+				const dist = rgbDistance(out, o, br, bg, bb)
+				if (dist <= maxDist) {
+					out[o] = 0
+					out[o + 1] = 0
+					out[o + 2] = 0
+					out[o + 3] = 0
+					removedMask[idx] = 1
+					nextFrontier[idx] = 1
+					removedPixels++
+					cleanedEdgePixels++
+				} else if (dist <= edgeMaxDist) {
+					const t = Math.max(0, Math.min(1, (dist - maxDist) / (edgeMaxDist - maxDist)))
+					const alphaMix = Math.max(0.22, t)
+					const nr = Math.round(Math.max(0, Math.min(255, (out[o] - (1 - alphaMix) * br) / alphaMix)))
+					const ng = Math.round(Math.max(0, Math.min(255, (out[o + 1] - (1 - alphaMix) * bg) / alphaMix)))
+					const nb = Math.round(Math.max(0, Math.min(255, (out[o + 2] - (1 - alphaMix) * bb) / alphaMix)))
+					const atten = a < 245 ? t * t : Math.min(1, 0.25 + 0.75 * t)
+					out[o] = nr
+					out[o + 1] = ng
+					out[o + 2] = nb
+					out[o + 3] = Math.round(a * atten)
+					nextFrontier[idx] = 1
+					cleanedEdgePixels++
+				}
+			}
+		}
+		frontier = nextFrontier
+	}
+
+	let remainingOpaquePixels = 0
+	for (let i = 0; i < total; i++) {
+		if (out[i * 4 + 3] > 8) remainingOpaquePixels++
+	}
+
+	return {
+		output: new ImageData(out, width, height),
+		removedPixels,
+		cleanedEdgePixels,
+		remainingOpaquePixels,
 	}
 }
 
@@ -206,6 +383,226 @@ export function isPaintBucketFillShape(editor: Editor, shapeId: TLShapeId): bool
 	if (!shape || shape.type !== 'image') return false
 	const meta = (shape as TLImageShape).meta as Record<string, unknown> | undefined
 	return meta?.isPaintBucketFill === true
+}
+
+export function getPaintBucketFillLayers(
+	editor: Editor,
+	targetShapeId?: TLShapeId
+): PaintBucketFillLayer[] {
+	const layers: PaintBucketFillLayer[] = []
+	for (const shape of editor.getCurrentPageShapesSorted()) {
+		if (shape.type !== 'image') continue
+		const meta = shape.meta as Record<string, unknown> | undefined
+		if (meta?.isPaintBucketFill !== true) continue
+		const fillFor = meta.paintBucketFillFor as TLShapeId | undefined
+		if (targetShapeId && fillFor !== targetShapeId) continue
+		layers.push({
+			id: shape.id,
+			targetShapeId: fillFor,
+			color: typeof meta.fillColor === 'string' ? meta.fillColor : '#4DABF7',
+			opacity:
+				typeof meta.fillOpacity === 'number' && Number.isFinite(meta.fillOpacity)
+					? meta.fillOpacity
+					: shape.opacity > 0
+						? shape.opacity
+						: 1,
+			tolerance:
+				typeof meta.tolerance === 'number' && Number.isFinite(meta.tolerance)
+					? meta.tolerance
+					: 32,
+			bleed: typeof meta.bleed === 'number' && Number.isFinite(meta.bleed) ? meta.bleed : 0,
+			contiguous: typeof meta.contiguous === 'boolean' ? meta.contiguous : true,
+			isExterior: meta.isExterior === true,
+			borderPixels:
+				typeof meta.borderPixels === 'number' && Number.isFinite(meta.borderPixels)
+					? meta.borderPixels
+					: 0,
+			hidden: meta.hidden === true,
+		})
+	}
+	return layers
+}
+
+export function togglePaintBucketFillVisibility(editor: Editor, fillShapeId: TLShapeId): boolean {
+	const shape = editor.getShape(fillShapeId)
+	if (!shape || shape.type !== 'image') return false
+	const meta = (shape.meta as Record<string, unknown> | undefined) ?? {}
+	if (meta.isPaintBucketFill !== true) return false
+	const nextHidden = meta.hidden !== true
+	const storedOpacity =
+		typeof meta.fillOpacity === 'number' && Number.isFinite(meta.fillOpacity)
+			? meta.fillOpacity
+			: shape.opacity > 0
+				? shape.opacity
+				: 1
+	editor.markHistoryStoppingPoint('paint-bucket-toggle-layer')
+	editor.updateShape({
+		id: fillShapeId,
+		type: 'image',
+		opacity: nextHidden ? 0 : storedOpacity,
+		meta: {
+			...meta,
+			fillOpacity: storedOpacity,
+			hidden: nextHidden,
+		},
+	})
+	logDiagnostic(
+		'paint-bucket',
+		'info',
+		`${nextHidden ? 'Hidden' : 'Shown'} paint-bucket fill layer ${fillShapeId}`
+	)
+	return nextHidden
+}
+
+export function removePaintBucketFillById(editor: Editor, fillShapeId: TLShapeId): boolean {
+	if (!isPaintBucketFillShape(editor, fillShapeId)) return false
+	editor.markHistoryStoppingPoint('paint-bucket-delete-layer')
+	editor.deleteShapes([fillShapeId])
+	logDiagnostic('paint-bucket', 'info', `Deleted paint-bucket fill layer ${fillShapeId}`)
+	return true
+}
+
+export function removeExteriorPaintBucketFills(
+	editor: Editor,
+	targetShapeId?: TLShapeId
+): number {
+	const idsToDelete = getPaintBucketFillLayers(editor, targetShapeId)
+		.filter((layer) => layer.isExterior)
+		.map((layer) => layer.id)
+
+	if (idsToDelete.length > 0) {
+		editor.markHistoryStoppingPoint('paint-bucket-remove-bg')
+		editor.deleteShapes(idsToDelete)
+		logDiagnostic(
+			'paint-bucket',
+			'event',
+			`Removed ${idsToDelete.length} exterior background fill layer(s)`
+		)
+	}
+	return idsToDelete.length
+}
+
+/**
+ * Remove matching exterior background pixels from paint-bucket fill layers (including legacy layers
+ * created before `isExterior` tracking) with a 2-pass anti-alias halo cleanup.
+ * Interior fill layers whose border does not match `bgColor` are preserved intact.
+ */
+export async function eraseBackgroundColorFromFills(
+	editor: Editor,
+	bgColor: string,
+	tolerance: number,
+	targetShapeId?: TLShapeId
+): Promise<BackgroundRemovalResult> {
+	const layers = getPaintBucketFillLayers(editor, targetShapeId)
+	const idsToDelete: TLShapeId[] = []
+	const updates: Array<{
+		id: TLShapeId
+		oldMeta: Record<string, unknown>
+		pngDataUrl: string
+		w: number
+		h: number
+	}> = []
+	let totalRemovedPixels = 0
+	let totalCleanedEdgePixels = 0
+
+	for (const layer of layers) {
+		const shape = editor.getShape(layer.id)
+		if (!shape || shape.type !== 'image' || !shape.props.assetId) continue
+		const asset = editor.getAsset(shape.props.assetId)
+		if (!asset || asset.type !== 'image' || !asset.props.src) continue
+
+		try {
+			const img = await loadImageElement(asset.props.src)
+			const w = Math.max(1, img.naturalWidth || Math.round(asset.props.w || shape.props.w))
+			const h = Math.max(1, img.naturalHeight || Math.round(asset.props.h || shape.props.h))
+			const canvas = document.createElement('canvas')
+			canvas.width = w
+			canvas.height = h
+			const ctx = canvas.getContext('2d', { willReadFrequently: true })
+			if (!ctx) continue
+			ctx.clearRect(0, 0, w, h)
+			ctx.drawImage(img, 0, 0, w, h)
+
+			let imgData: ImageData
+			try {
+				imgData = ctx.getImageData(0, 0, w, h)
+			} catch {
+				continue
+			}
+
+			const cleaned = stripExteriorColorWithHaloCleanup(imgData, bgColor, tolerance)
+			if (cleaned.removedPixels === 0 && cleaned.cleanedEdgePixels === 0) continue
+
+			totalRemovedPixels += cleaned.removedPixels
+			totalCleanedEdgePixels += cleaned.cleanedEdgePixels
+
+			if (cleaned.remainingOpaquePixels === 0) {
+				idsToDelete.push(layer.id)
+			} else {
+				ctx.clearRect(0, 0, w, h)
+				ctx.putImageData(cleaned.output, 0, 0)
+				updates.push({
+					id: layer.id,
+					oldMeta: (shape.meta as Record<string, unknown> | undefined) ?? {},
+					pngDataUrl: canvas.toDataURL('image/png'),
+					w,
+					h,
+				})
+			}
+		} catch {
+			// Skip unreadable fill layer asset
+		}
+	}
+
+	if (idsToDelete.length > 0 || updates.length > 0) {
+		editor.markHistoryStoppingPoint('paint-bucket-erase-bg-color')
+		editor.run(() => {
+			if (idsToDelete.length > 0) {
+				editor.deleteShapes(idsToDelete)
+			}
+			for (const upd of updates) {
+				const newAssetId = AssetRecordType.createId()
+				editor.createAssets([
+					{
+						id: newAssetId,
+						type: 'image',
+						typeName: 'asset',
+						props: {
+							name: 'paint-bucket-fill-cleaned.png',
+							src: upd.pngDataUrl,
+							w: upd.w,
+							h: upd.h,
+							mimeType: 'image/png',
+							isAnimated: false,
+						},
+						meta: { isPaintBucketFill: true },
+					},
+				])
+				editor.updateShape({
+					id: upd.id,
+					type: 'image',
+					props: { assetId: newAssetId },
+					meta: {
+						...upd.oldMeta,
+						isExterior: false,
+						borderPixels: 0,
+					},
+				})
+			}
+		})
+		logDiagnostic(
+			'paint-bucket',
+			'event',
+			`Background color ${bgColor} erased (${idsToDelete.length} deleted, ${updates.length} cleaned, ${totalRemovedPixels} px removed, ${totalCleanedEdgePixels} edge px cleaned)`
+		)
+	}
+
+	return {
+		removedLayers: idsToDelete.length,
+		cleanedLayers: updates.length,
+		removedPixels: totalRemovedPixels,
+		cleanedEdgePixels: totalCleanedEdgePixels,
+	}
 }
 
 export function removePaintBucketFills(editor: Editor, targetShapeId?: TLShapeId): number {
@@ -419,7 +816,11 @@ async function applyPaintBucketAtPoint(editor: Editor, pagePoint: { x: number; y
 	const existingFills = allSorted.filter((s): s is TLImageShape => {
 		if (s.type !== 'image') return false
 		const meta = s.meta as Record<string, unknown> | undefined
-		return meta?.isPaintBucketFill === true && targetIdSet.has(meta.paintBucketFillFor as TLShapeId)
+		return (
+			meta?.isPaintBucketFill === true &&
+			meta?.hidden !== true &&
+			targetIdSet.has(meta.paintBucketFillFor as TLShapeId)
+		)
 	})
 	for (const fillShape of existingFills) {
 		const fillAssetId = fillShape.props.assetId
@@ -455,7 +856,12 @@ async function applyPaintBucketAtPoint(editor: Editor, pagePoint: { x: number; y
 		return
 	}
 
-	const { output, filledPixels } = computeFloodFillLayer(sourceImageData, seedX, seedY, style)
+	const { output, filledPixels, isExterior, borderPixels } = computeFloodFillLayer(
+		sourceImageData,
+		seedX,
+		seedY,
+		style
+	)
 	if (filledPixels === 0) {
 		logDiagnostic('paint-bucket', 'warn', 'Flood fill matched 0 pixels at clicked point')
 		return
@@ -528,8 +934,13 @@ async function applyPaintBucketAtPoint(editor: Editor, pagePoint: { x: number; y
 				isPaintBucketFill: true,
 				paintBucketFillFor: linkTargetId,
 				fillColor: style.color,
+				fillOpacity: style.opacity,
 				tolerance: style.tolerance,
 				bleed: style.bleed,
+				contiguous: style.contiguous,
+				isExterior,
+				borderPixels,
+				hidden: false,
 			},
 		})
 		if (!insertIndex) {
@@ -537,14 +948,21 @@ async function applyPaintBucketAtPoint(editor: Editor, pagePoint: { x: number; y
 		}
 	})
 
-	logDiagnostic('paint-bucket', 'event', `Paint Bucket filled ${filledPixels} px (${style.color})`, {
-		targetCount: targetShapes.length,
-		targetShapeId: linkTargetId,
-		tolerance: style.tolerance,
-		bleed: style.bleed,
-		contiguous: style.contiguous,
-		canvas: `${canvasW}x${canvasH}`,
-	})
+	logDiagnostic(
+		'paint-bucket',
+		'event',
+		`Paint Bucket filled ${filledPixels} px (${style.color}, ${isExterior ? 'exterior/bg' : 'interior'})`,
+		{
+			targetCount: targetShapes.length,
+			targetShapeId: linkTargetId,
+			isExterior,
+			borderPixels,
+			tolerance: style.tolerance,
+			bleed: style.bleed,
+			contiguous: style.contiguous,
+			canvas: `${canvasW}x${canvasH}`,
+		}
+	)
 }
 
 export class PaintBucketTool extends StateNode {

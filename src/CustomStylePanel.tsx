@@ -16,9 +16,14 @@ import {
 } from 'tldraw'
 import { IconLibrary } from './iconLibrary'
 import {
-	countPaintBucketFills,
+	type PaintBucketFillLayer,
+	eraseBackgroundColorFromFills,
+	getPaintBucketFillLayers,
 	paintBucketStyle,
+	removeExteriorPaintBucketFills,
+	removePaintBucketFillById,
 	removePaintBucketFills,
+	togglePaintBucketFillVisibility,
 } from './paintBucket'
 import {
 	type ExtractedSvgParts,
@@ -1282,7 +1287,12 @@ export function VectorPropertiesPanel({ isMobile }: { isMobile?: boolean }) {
 	const isStampTool = toolId === 'stamp'
 	const isPaintBucketTool = toolId === 'paint-bucket'
 	const bucketStyle = useValue('paintBucketStyle', () => paintBucketStyle.get(), [])
-	const paintBucketCount = useValue('paintBucketCount', () => countPaintBucketFills(editor), [editor])
+	const selectedSvgTargetId = selectedSvgImages.length === 1 ? selectedSvgImages[0].id : undefined
+	const paintBucketLayers = useValue(
+		'paintBucketLayers',
+		() => getPaintBucketFillLayers(editor, isPaintBucketTool ? undefined : selectedSvgTargetId),
+		[editor, isPaintBucketTool, selectedSvgTargetId]
+	)
 
 	const totalSelected = selectedVectors.length + selectedSvgImages.length
 	const titleText = isPaintBucketTool
@@ -1438,25 +1448,35 @@ export function VectorPropertiesPanel({ isMobile }: { isMobile?: boolean }) {
 					<div style={{ fontSize: 10.5, opacity: 0.72, lineHeight: 1.4 }}>
 						Clique à l&apos;intérieur d&apos;une zone (SVG importé ou tracés superposés, ex. boucle infinie) pour la remplir.
 					</div>
-					{paintBucketCount > 0 && (
-						<button
-							type="button"
-							onClick={() => removePaintBucketFills(editor)}
-							style={{
-								marginTop: 2,
-								padding: '5px 8px',
-								fontSize: 11,
-								fontWeight: 500,
-								borderRadius: 4,
-								border: '1px solid var(--tl-color-divider, rgba(128, 128, 128, 0.35))',
-								background: 'transparent',
-								color: 'inherit',
-								cursor: 'pointer',
-							}}
-						>
-							Réinitialiser les remplissages ({paintBucketCount})
-						</button>
-					)}
+					<PaintBucketLayersSection
+						editor={editor}
+						layers={paintBucketLayers}
+						defaultBgColor={bucketStyle.color}
+						tolerance={bucketStyle.tolerance}
+					/>
+				</div>
+			)}
+
+			{/* Calques de remplissage Seau associés au SVG sélectionné (avec retrait rapide du fond) */}
+			{!isPaintBucketTool && isSvgOnlySelection && paintBucketLayers.length > 0 && (
+				<div
+					style={{
+						display: 'flex',
+						flexDirection: 'column',
+						gap: 8,
+						padding: '8px 10px',
+						borderRadius: 'var(--tl-radius-2, 6px)',
+						background: 'var(--tl-color-muted-2, rgba(128, 128, 128, 0.06))',
+					}}
+				>
+					<div style={{ fontSize: 11, fontWeight: 600 }}>Remplissages Seau</div>
+					<PaintBucketLayersSection
+						editor={editor}
+						layers={paintBucketLayers}
+						targetShapeId={selectedSvgTargetId}
+						defaultBgColor={bucketStyle.color}
+						tolerance={bucketStyle.tolerance}
+					/>
 				</div>
 			)}
 
@@ -1644,6 +1664,253 @@ export function VectorPropertiesPanel({ isMobile }: { isMobile?: boolean }) {
 					</div>
 				</details>
 			)}
+		</div>
+	)
+}
+
+function PaintBucketLayersSection(props: {
+	editor: Editor
+	layers: PaintBucketFillLayer[]
+	targetShapeId?: TLImageShape['id']
+	defaultBgColor: string
+	tolerance: number
+}) {
+	const { editor, layers, targetShapeId, defaultBgColor, tolerance } = props
+	const exteriorLayers = layers.filter((layer) => layer.isExterior)
+	const [eraseColor, setEraseColor] = useState(
+		() => exteriorLayers[0]?.color ?? defaultBgColor
+	)
+	const [statusMsg, setStatusMsg] = useState('')
+	const [isBusy, setIsBusy] = useState(false)
+
+	useEffect(() => {
+		if (exteriorLayers.length > 0) {
+			setEraseColor(exteriorLayers[0].color)
+		}
+	}, [exteriorLayers.length, exteriorLayers[0]?.color])
+
+	useEffect(() => {
+		if (!statusMsg) return
+		const id = window.setTimeout(() => setStatusMsg(''), 4500)
+		return () => window.clearTimeout(id)
+	}, [statusMsg])
+
+	if (layers.length === 0) return null
+
+	const handleRemoveBg = () => {
+		const removed = removeExteriorPaintBucketFills(editor, targetShapeId)
+		setStatusMsg(
+			removed > 0
+				? `Fond retiré (sans BG) — ${removed} calque${removed > 1 ? 's' : ''} supprimé${removed > 1 ? 's' : ''}.`
+				: 'Aucun calque de fond extérieur détecté.'
+		)
+	}
+
+	const handleEraseBgColor = () => {
+		if (isBusy) return
+		setIsBusy(true)
+		void eraseBackgroundColorFromFills(editor, eraseColor, tolerance, targetShapeId)
+			.then((res) => {
+				if (res.removedLayers === 0 && res.cleanedLayers === 0) {
+					setStatusMsg(`Aucun fond « ${eraseColor} » détecté sur les bords.`)
+				} else {
+					const parts: string[] = []
+					if (res.removedLayers > 0) {
+						parts.push(`${res.removedLayers} calque(s) supprimé(s)`)
+					}
+					if (res.cleanedLayers > 0) {
+						parts.push(
+							`${res.cleanedLayers} nettoyé(s) (${res.cleanedEdgePixels} px bord AA)`
+						)
+					}
+					setStatusMsg(`Sans BG : ${parts.join(', ')}.`)
+				}
+			})
+			.finally(() => setIsBusy(false))
+	}
+
+	return (
+		<div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 2 }}>
+			{/* Bouton principal : Retirer le fond (Sans BG) */}
+			{exteriorLayers.length > 0 && (
+				<button
+					type="button"
+					onClick={handleRemoveBg}
+					style={{
+						padding: '6px 8px',
+						fontSize: 11,
+						fontWeight: 600,
+						borderRadius: 5,
+						border: '1px solid #e03131',
+						background: 'rgba(224, 49, 49, 0.1)',
+						color: '#c92a2a',
+						cursor: 'pointer',
+					}}
+				>
+					Retirer le fond — Sans BG ({exteriorLayers.length})
+				</button>
+			)}
+
+			{/* Liste des calques (extérieur vs intérieur) avec masquer/afficher et suppression */}
+			<div style={{ display: 'flex', flexDirection: 'column', gap: 4, maxHeight: 150, overflowY: 'auto' }}>
+				{layers.map((layer) => (
+					<div
+						key={layer.id}
+						style={{
+							display: 'flex',
+							alignItems: 'center',
+							gap: 6,
+							padding: '4px 6px',
+							borderRadius: 4,
+							border: '1px solid var(--tl-color-divider, rgba(128, 128, 128, 0.25))',
+							background: 'var(--tl-color-panel, #ffffff)',
+							opacity: layer.hidden ? 0.55 : 1,
+							fontSize: 10.5,
+						}}
+					>
+						<span
+							title={layer.color}
+							style={{
+								width: 12,
+								height: 12,
+								borderRadius: 3,
+								background: layer.color,
+								border: '1px solid rgba(0, 0, 0, 0.25)',
+								flexShrink: 0,
+							}}
+						/>
+						<span
+							style={{
+								flex: 1,
+								minWidth: 0,
+								overflow: 'hidden',
+								textOverflow: 'ellipsis',
+								whiteSpace: 'nowrap',
+								fontWeight: 500,
+							}}
+						>
+							{layer.isExterior ? 'Fond extérieur' : 'Intérieur'}
+						</span>
+						<span
+							style={{
+								fontSize: 9,
+								padding: '1px 4px',
+								borderRadius: 3,
+								fontWeight: 600,
+								background: layer.isExterior
+									? 'rgba(224, 49, 49, 0.14)'
+									: 'rgba(47, 158, 68, 0.14)',
+								color: layer.isExterior ? '#c92a2a' : '#2b8a3e',
+								flexShrink: 0,
+							}}
+						>
+							{layer.isExterior ? 'BG' : 'Int.'}
+						</span>
+						<button
+							type="button"
+							title={layer.hidden ? 'Afficher ce calque' : 'Masquer ce calque'}
+							aria-label={layer.hidden ? 'Afficher' : 'Masquer'}
+							onClick={() => togglePaintBucketFillVisibility(editor, layer.id)}
+							style={{
+								padding: '1px 5px',
+								fontSize: 9.5,
+								borderRadius: 3,
+								border: '1px solid var(--tl-color-divider, rgba(128, 128, 128, 0.3))',
+								background: 'transparent',
+								color: 'inherit',
+								cursor: 'pointer',
+								flexShrink: 0,
+							}}
+						>
+							{layer.hidden ? 'Voir' : 'Masq.'}
+						</button>
+						<button
+							type="button"
+							title="Supprimer ce calque"
+							aria-label="Supprimer ce calque"
+							onClick={() => removePaintBucketFillById(editor, layer.id)}
+							style={{
+								width: 18,
+								height: 18,
+								padding: 0,
+								fontSize: 12,
+								lineHeight: '16px',
+								borderRadius: 3,
+								border: '1px solid var(--tl-color-divider, rgba(128, 128, 128, 0.3))',
+								background: 'transparent',
+								color: 'inherit',
+								cursor: 'pointer',
+								flexShrink: 0,
+							}}
+						>
+							×
+						</button>
+					</div>
+				))}
+			</div>
+
+			{/* Effacer une couleur de fond (avec nettoyage anti-halo des bords) */}
+			<div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+				<input
+					type="color"
+					aria-label="Couleur de fond à effacer"
+					title="Couleur de fond à effacer"
+					value={HEX.test(eraseColor) ? eraseColor : '#ffffff'}
+					onChange={(e) => setEraseColor(e.target.value)}
+					style={{
+						width: 24,
+						height: 24,
+						padding: 0,
+						border: '1px solid var(--tl-color-divider, rgba(128, 128, 128, 0.35))',
+						borderRadius: 4,
+						background: 'transparent',
+						cursor: 'pointer',
+						flexShrink: 0,
+					}}
+				/>
+				<button
+					type="button"
+					disabled={isBusy}
+					title="Supprime la couleur choisie depuis les bords avec nettoyage anti-halo AA"
+					onClick={handleEraseBgColor}
+					style={{
+						flex: 1,
+						padding: '5px 7px',
+						fontSize: 10.5,
+						fontWeight: 500,
+						borderRadius: 4,
+						border: '1px solid var(--tl-color-divider, rgba(128, 128, 128, 0.35))',
+						background: 'transparent',
+						color: 'inherit',
+						cursor: isBusy ? 'wait' : 'pointer',
+					}}
+				>
+					{isBusy ? 'Nettoyage…' : 'Effacer couleur de fond'}
+				</button>
+			</div>
+
+			{statusMsg && (
+				<div style={{ fontSize: 10, opacity: 0.85, lineHeight: 1.35, color: '#1971c2' }}>
+					{statusMsg}
+				</div>
+			)}
+
+			<button
+				type="button"
+				onClick={() => removePaintBucketFills(editor, targetShapeId)}
+				style={{
+					padding: '5px 8px',
+					fontSize: 10.5,
+					fontWeight: 500,
+					borderRadius: 4,
+					border: '1px solid var(--tl-color-divider, rgba(128, 128, 128, 0.35))',
+					background: 'transparent',
+					color: 'inherit',
+					cursor: 'pointer',
+				}}
+			>
+				Réinitialiser les remplissages ({layers.length})
+			</button>
 		</div>
 	)
 }
