@@ -182,6 +182,28 @@ export function HighlighterIcon({ size = 18 }: { size?: number }) {
 	)
 }
 
+// Icône Seau de peinture (flood-fill)
+export function PaintBucketIcon({ size = 18 }: { size?: number }) {
+	return (
+		<svg
+			width={size}
+			height={size}
+			viewBox="0 0 24 24"
+			fill="none"
+			stroke="currentColor"
+			strokeWidth="2"
+			strokeLinecap="round"
+			strokeLinejoin="round"
+			style={{ display: 'block' }}
+		>
+			<path d="m19 11-8-8-8.6 8.6a2 2 0 0 0 0 2.8l5.2 5.2c.8.8 2 .8 2.8 0L19 11Z" />
+			<path d="m5 2 5 5" />
+			<path d="M2 13h15" />
+			<path d="M22 20a2 2 0 1 1-4 0c0-1.6 1.7-2.4 2-4 .3 1.6 2 2.4 2 4Z" fill="currentColor" />
+		</svg>
+	)
+}
+
 export interface DrawingSubTool {
 	id: string
 	label: string
@@ -504,7 +526,36 @@ export function StampToolbarItem() {
 	return <ToolbarItem tool="stamp" />
 }
 
-// Contenu complet de la barre d'outils intégrant le bouton de dessin groupé et le Tampon dans le panneau des formes/outils
+// Outil Seau de peinture accessible directement dans la barre d'outils
+export function PaintBucketToolbarItem() {
+	const editor = useEditor()
+	const isActive = useValue(
+		'isPaintBucketActive',
+		() => editor.getCurrentToolId() === 'paint-bucket',
+		[editor]
+	)
+	return (
+		<button
+			type="button"
+			className="tlui-button tlui-button__icon tlui-button__tool"
+			aria-pressed={isActive ? 'true' : 'false'}
+			data-isactive={isActive}
+			data-testid="tools.paint-bucket"
+			title="Seau de peinture (G) — Remplir une zone fermée ou superposée"
+			onClick={() => editor.setCurrentTool('paint-bucket')}
+			style={{
+				display: 'flex',
+				alignItems: 'center',
+				justifyContent: 'center',
+				cursor: 'pointer',
+			}}
+		>
+			<PaintBucketIcon size={18} />
+		</button>
+	)
+}
+
+// Contenu complet de la barre d'outils intégrant le bouton de dessin groupé, le Seau de peinture et le Tampon dans le panneau des formes/outils
 export function CustomToolbarContent() {
 	return (
 		<>
@@ -512,6 +563,7 @@ export function CustomToolbarContent() {
 			<HandToolbarItem />
 			{/* Bouton de dessin groupé regroupant Stylo, Pinceau, Plume, Flèche et Dessin libre */}
 			<GroupedDrawToolbarItem />
+			<PaintBucketToolbarItem />
 			<EraserToolbarItem />
 			<ArrowToolbarItem />
 			<TextToolbarItem />

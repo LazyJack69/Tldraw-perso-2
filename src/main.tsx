@@ -2,7 +2,10 @@ import React from 'react'
 import ReactDOM from 'react-dom/client'
 import App from './App.tsx'
 import { ErrorBoundary } from './ErrorBoundary.tsx'
+import { installDiagnosticInterceptors } from './debugLogger.ts'
 import './index.css'
+
+installDiagnosticInterceptors()
 
 // Ignore benign Chromium ResizeObserver loop notifications emitted by tldraw's layout observers,
 // and log all other unhandled errors/rejections clearly for diagnostics.

@@ -12,6 +12,10 @@ const PRELOAD_PATH = path.resolve(__dirname, 'preload.cjs')
 
 const SESSION_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/
 const PREFERRED_LOCAL_PORT = 45817
+const IS_TEST_MODE_FLAG =
+	process.argv.includes('--test-mode') ||
+	process.env.VITE_TEST_MODE === '1' ||
+	process.env.TEST_MODE === '1'
 
 const MIME_TYPES = {
 	'.html': 'text/html; charset=utf-8',
@@ -345,10 +349,15 @@ function createWindow(sessionId = 'default', referenceWindow = null) {
 		if (sessionId !== 'default') {
 			appUrl.searchParams.set('window', sessionId)
 		}
+		if (IS_TEST_MODE_FLAG) {
+			appUrl.searchParams.set('testMode', '1')
+		}
 		void win.loadURL(appUrl.toString())
 	} else {
-		const query = sessionId !== 'default' ? { window: sessionId } : undefined
-		void win.loadFile(DIST_INDEX_PATH, { query })
+		const query = {}
+		if (sessionId !== 'default') query.window = sessionId
+		if (IS_TEST_MODE_FLAG) query.testMode = '1'
+		void win.loadFile(DIST_INDEX_PATH, { query: Object.keys(query).length > 0 ? query : undefined })
 	}
 
 	return win
@@ -451,6 +460,31 @@ ipcMain.handle('clipboard:write-text', (event, text) => {
 	}
 	clipboard.writeText(text)
 	return true
+})
+
+ipcMain.handle('devtools:toggle', (event) => {
+	assertTrustedSender(event)
+	const win = BrowserWindow.fromWebContents(event.sender)
+	if (!win || win.isDestroyed()) {
+		return { open: false }
+	}
+	if (win.webContents.isDevToolsOpened()) {
+		win.webContents.closeDevTools()
+		return { open: false }
+	}
+	win.webContents.openDevTools({ mode: 'detach' })
+	return { open: true }
+})
+
+ipcMain.handle('app:get-runtime-info', (event) => {
+	assertTrustedSender(event)
+	return {
+		isPackaged: app.isPackaged,
+		testMode: IS_TEST_MODE_FLAG,
+		origin: DEV_SERVER_ORIGIN || localServerOrigin || null,
+		platform: process.platform,
+		version: app.getVersion(),
+	}
 })
 
 app.whenReady().then(async () => {

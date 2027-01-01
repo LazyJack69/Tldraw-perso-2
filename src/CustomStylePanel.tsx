@@ -16,6 +16,11 @@ import {
 } from 'tldraw'
 import { IconLibrary } from './iconLibrary'
 import {
+	countPaintBucketFills,
+	paintBucketStyle,
+	removePaintBucketFills,
+} from './paintBucket'
+import {
 	type ExtractedSvgParts,
 	type SvgColorPart,
 	type SvgPaintInfo,
@@ -58,7 +63,16 @@ const QUICK_COLORS = [
 	'#E03131',
 ]
 
-const CUSTOM_TOOL_IDS = ['pen', 'classic-brush', 'quill', 'vector-arrow', 'stamp', 'stabilo', 'highlighter']
+const CUSTOM_TOOL_IDS = [
+	'pen',
+	'classic-brush',
+	'quill',
+	'vector-arrow',
+	'stamp',
+	'stabilo',
+	'highlighter',
+	'paint-bucket',
+]
 
 const TOOL_NAMES: Record<string, string> = {
 	pen: 'Stylo',
@@ -68,6 +82,7 @@ const TOOL_NAMES: Record<string, string> = {
 	quill: 'Plume',
 	'vector-arrow': 'Flèche',
 	stamp: 'Tampon',
+	'paint-bucket': 'Seau de peinture',
 }
 
 function isCustomToolOrShape(editor: Editor): boolean {
@@ -313,6 +328,9 @@ function buildVectorParts(vectors: VectorPathShape[]): {
 			enabled: shape.props.fillEnabled,
 			originallyNone: !shape.props.fillEnabled,
 			toggleable: true,
+			tagName: 'path',
+			opacity: Math.round(shape.opacity * 100) / 100,
+			strokeWidth: shape.props.strokeWidth,
 			shapeIds: [shape.id],
 		})
 
@@ -351,6 +369,9 @@ function buildVectorParts(vectors: VectorPathShape[]): {
 			enabled: shape.props.strokeEnabled,
 			originallyNone: !shape.props.strokeEnabled,
 			toggleable: true,
+			tagName: 'path',
+			opacity: Math.round(shape.opacity * 100) / 100,
+			strokeWidth: shape.props.strokeWidth,
 			shapeIds: [shape.id],
 		})
 	})
@@ -378,6 +399,10 @@ function SvgPartsColorSection(props: {
 	activePartId: string | null
 	onSelectPart(part: SvgColorPart | VectorColorPartItem | null): void
 	onChangePartColor(part: SvgColorPart | VectorColorPartItem, hex: string): void
+	onChangeElementProps?(
+		part: SvgColorPart | VectorColorPartItem,
+		props: { opacity?: number; strokeWidth?: number }
+	): void
 	onTogglePartEnabled?(part: SvgColorPart | VectorColorPartItem, enabled: boolean): void
 	onResetPart?(part: SvgColorPart | VectorColorPartItem): void
 	onHoverPart?(part: SvgColorPart | VectorColorPartItem | null): void
@@ -389,6 +414,7 @@ function SvgPartsColorSection(props: {
 		activePartId,
 		onSelectPart,
 		onChangePartColor,
+		onChangeElementProps,
 		onTogglePartEnabled,
 		onResetPart,
 		onHoverPart,
@@ -607,9 +633,63 @@ function SvgPartsColorSection(props: {
 								)}
 							</div>
 
+							{mode === 'element' && (part.groupPath || part.viaUse || part.viaImage || part.isClosed !== undefined) && (
+								<div
+									style={{
+										display: 'flex',
+										alignItems: 'center',
+										gap: 6,
+										paddingLeft: part.toggleable ? 19 : 2,
+										fontSize: 9.5,
+										opacity: 0.65,
+										overflow: 'hidden',
+										whiteSpace: 'nowrap',
+										textOverflow: 'ellipsis',
+									}}
+								>
+									{part.viaImage && (
+										<span
+											style={{
+												fontFamily: 'monospace',
+												padding: '0 3px',
+												borderRadius: 3,
+												border: '1px solid rgba(128,128,128,0.35)',
+												flexShrink: 0,
+											}}
+										>
+											&lt;svg&gt;
+										</span>
+									)}
+									{part.viaUse && (
+										<span
+											style={{
+												fontFamily: 'monospace',
+												padding: '0 3px',
+												borderRadius: 3,
+												border: '1px solid rgba(128,128,128,0.35)',
+												flexShrink: 0,
+											}}
+										>
+											&lt;use&gt;
+										</span>
+									)}
+									{part.groupPath && (
+										<span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
+											{part.groupPath}
+										</span>
+									)}
+									{part.tagName === 'path' && part.isClosed === false && (
+										<span style={{ flexShrink: 0 }}>ouvert</span>
+									)}
+								</div>
+							)}
+
 							{isActive && (
 								<div
 									style={{
+										display: 'flex',
+										flexDirection: 'column',
+										gap: 6,
 										paddingTop: 6,
 										borderTop: '1px solid var(--tl-color-divider, rgba(128, 128, 128, 0.18))',
 									}}
@@ -619,6 +699,32 @@ function SvgPartsColorSection(props: {
 										value={safeColor}
 										onChange={(hex) => onChangePartColor(part, hex)}
 									/>
+									{mode === 'element' && onChangeElementProps && part.kind !== 'stop' && (
+										<>
+											<SliderRow
+												label="Opacité"
+												value={part.opacity ?? 1}
+												min={0}
+												max={1}
+												step={0.01}
+												display={`${Math.round((part.opacity ?? 1) * 100)} %`}
+												onChange={(opacity) => onChangeElementProps(part, { opacity })}
+											/>
+											{part.kind === 'stroke' && (
+												<SliderRow
+													label="Épaisseur"
+													value={part.strokeWidth ?? 1}
+													min={MIN_STROKE_WIDTH}
+													max={Math.max(MAX_STROKE_WIDTH, part.strokeWidth ?? 1)}
+													step={0.25}
+													display={`${part.strokeWidth ?? 1} px`}
+													onChange={(strokeWidth) =>
+														onChangeElementProps(part, { strokeWidth })
+													}
+												/>
+											)}
+										</>
+									)}
 								</div>
 							)}
 						</div>
@@ -992,9 +1098,15 @@ export function VectorPropertiesPanel({ isMobile }: { isMobile?: boolean }) {
 				elementOverrides: { [elKey]: normalized },
 			})
 		} else {
-			void applyRecolorToSvgImageShapes(editor, selectedSvgImages, {
-				colorOverrides: { [part.id]: normalized },
-			})
+			const removeElementKeys = part.elementIndices.map((idx) => `${idx}:${part.kind}`)
+			void applyRecolorToSvgImageShapes(
+				editor,
+				selectedSvgImages,
+				{
+					colorOverrides: { [part.id]: normalized },
+				},
+				{ removeElementKeys }
+			)
 		}
 	}
 
@@ -1029,15 +1141,51 @@ export function VectorPropertiesPanel({ isMobile }: { isMobile?: boolean }) {
 		})
 	}
 
+	const handleChangeElementProps = (
+		part: SvgColorPart | VectorColorPartItem,
+		nextProps: { opacity?: number; strokeWidth?: number }
+	) => {
+		clearHoverPreview()
+
+		if ('shapeIds' in part) {
+			const targets = part.shapeIds
+				.map((id) => selectedVectors.find((s) => s.id === id))
+				.filter((s): s is VectorPathShape => !!s)
+			if (targets.length === 0) return
+			if (nextProps.opacity !== undefined) {
+				const clamped = Math.min(1, Math.max(0, nextProps.opacity))
+				editor.updateShapes(
+					targets.map((s) => ({ id: s.id, type: VECTOR_PATH_TYPE, opacity: clamped }))
+				)
+			}
+			if (nextProps.strokeWidth !== undefined) {
+				const propPatch: Partial<PenStyle> = { strokeWidth: nextProps.strokeWidth }
+				editor.updateShapes(
+					targets.map((s) => ({ id: s.id, type: VECTOR_PATH_TYPE, props: propPatch }))
+				)
+			}
+			return
+		}
+
+		if (!hasSvgImages || !part.id.startsWith('el:')) return
+		const elIdx = part.id.slice(3).split(':')[0]
+		if (!elIdx) return
+		void applyRecolorToSvgImageShapes(editor, selectedSvgImages, {
+			elementProps: { [elIdx]: nextProps },
+		})
+	}
+
 	const handleResetPart = (part: SvgColorPart | VectorColorPartItem) => {
 		if ('shapeIds' in part || !hasSvgImages) return
 		clearHoverPreview()
 		if (part.id.startsWith('el:')) {
+			const elKey = part.id.slice(3)
+			const elIdx = elKey.split(':')[0]
 			void applyRecolorToSvgImageShapes(
 				editor,
 				selectedSvgImages,
 				{},
-				{ removeElementKey: part.id.slice(3) }
+				{ removeElementKey: elKey, removeElementPropsKey: elIdx }
 			)
 		} else {
 			void applyRecolorToSvgImageShapes(
@@ -1132,9 +1280,14 @@ export function VectorPropertiesPanel({ isMobile }: { isMobile?: boolean }) {
 	}, [])
 
 	const isStampTool = toolId === 'stamp'
+	const isPaintBucketTool = toolId === 'paint-bucket'
+	const bucketStyle = useValue('paintBucketStyle', () => paintBucketStyle.get(), [])
+	const paintBucketCount = useValue('paintBucketCount', () => countPaintBucketFills(editor), [editor])
+
 	const totalSelected = selectedVectors.length + selectedSvgImages.length
-	const titleText =
-		hasVectors && hasSvgImages
+	const titleText = isPaintBucketTool
+		? 'Seau de peinture'
+		: hasVectors && hasSvgImages
 			? `SVG & Tracés (${totalSelected})`
 			: isSvgOnlySelection
 				? selectedSvgImages.length > 1
@@ -1143,7 +1296,7 @@ export function VectorPropertiesPanel({ isMobile }: { isMobile?: boolean }) {
 				: hasVectors
 					? `Tracé vectoriel (${selectedVectors.length})`
 					: (TOOL_NAMES[toolId] ? `Outil ${TOOL_NAMES[toolId]}` : 'Propriétés vectorielles')
-	const badgeText = isSvgOnlySelection ? 'SVG' : 'Vectoriel'
+	const badgeText = isPaintBucketTool ? 'Raster' : isSvgOnlySelection ? 'SVG' : 'Vectoriel'
 
 	return (
 		<div
@@ -1211,13 +1364,105 @@ export function VectorPropertiesPanel({ isMobile }: { isMobile?: boolean }) {
 					activePartId={activePartId}
 					onSelectPart={handleSelectPart}
 					onChangePartColor={handleChangePartColor}
+					onChangeElementProps={handleChangeElementProps}
 					onTogglePartEnabled={handleTogglePartEnabled}
 					onResetPart={isSvgOnlySelection ? handleResetPart : undefined}
 					onHoverPart={handleHoverPart}
 				/>
 			)}
 
+			{/* Réglages dédiés à l'outil Seau de peinture */}
+			{isPaintBucketTool && (
+				<div
+					style={{
+						display: 'flex',
+						flexDirection: 'column',
+						gap: 8,
+						padding: '8px 10px',
+						borderRadius: 'var(--tl-radius-2, 6px)',
+						background: 'var(--tl-color-muted-2, rgba(128, 128, 128, 0.06))',
+					}}
+				>
+					<ColorSelector
+						label="Couleur"
+						value={bucketStyle.color}
+						onChange={(color) => paintBucketStyle.set({ ...bucketStyle, color })}
+					/>
+					<SliderRow
+						label="Opacité"
+						value={bucketStyle.opacity}
+						min={0.05}
+						max={1}
+						step={0.01}
+						display={percent(bucketStyle.opacity)}
+						onChange={(opacity) => paintBucketStyle.set({ ...bucketStyle, opacity })}
+					/>
+					<SliderRow
+						label="Tolérance"
+						value={bucketStyle.tolerance}
+						min={0}
+						max={120}
+						step={1}
+						display={`${bucketStyle.tolerance}`}
+						onChange={(tolerance) => paintBucketStyle.set({ ...bucketStyle, tolerance })}
+					/>
+					<SliderRow
+						label="Débord. AA"
+						value={bucketStyle.bleed}
+						min={0}
+						max={4}
+						step={1}
+						display={`${bucketStyle.bleed} px`}
+						onChange={(bleed) => paintBucketStyle.set({ ...bucketStyle, bleed })}
+					/>
+					<label
+						style={{
+							display: 'flex',
+							alignItems: 'center',
+							gap: 7,
+							fontSize: 11,
+							cursor: 'pointer',
+							userSelect: 'none',
+						}}
+					>
+						<input
+							type="checkbox"
+							checked={bucketStyle.contiguous}
+							onChange={(e) =>
+								paintBucketStyle.set({ ...bucketStyle, contiguous: e.target.checked })
+							}
+							style={{ margin: 0, cursor: 'pointer', accentColor: '#2f80ed' }}
+						/>
+						<span>Zone contiguë uniquement</span>
+					</label>
+					<div style={{ fontSize: 10.5, opacity: 0.72, lineHeight: 1.4 }}>
+						Clique à l&apos;intérieur d&apos;une zone (SVG importé ou tracés superposés, ex. boucle infinie) pour la remplir.
+					</div>
+					{paintBucketCount > 0 && (
+						<button
+							type="button"
+							onClick={() => removePaintBucketFills(editor)}
+							style={{
+								marginTop: 2,
+								padding: '5px 8px',
+								fontSize: 11,
+								fontWeight: 500,
+								borderRadius: 4,
+								border: '1px solid var(--tl-color-divider, rgba(128, 128, 128, 0.35))',
+								background: 'transparent',
+								color: 'inherit',
+								cursor: 'pointer',
+							}}
+						>
+							Réinitialiser les remplissages ({paintBucketCount})
+						</button>
+					)}
+				</div>
+			)}
+
 			{/* Section Contour */}
+			{!isPaintBucketTool && (
+			<>
 			<CollapsibleSection
 				title="Contour"
 				enabled={style.strokeEnabled}
@@ -1368,6 +1613,8 @@ export function VectorPropertiesPanel({ isMobile }: { isMobile?: boolean }) {
 					</button>
 				)}
 			</div>
+			</>
+			)}
 
 			{/* Bibliothèque de tampons / icônes (affichée quand l'outil tampon est actif ou toujours accessible) */}
 			{isStampTool ? (

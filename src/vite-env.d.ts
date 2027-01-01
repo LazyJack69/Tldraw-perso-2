@@ -41,12 +41,22 @@ interface ElectronSaveTldrResult {
 	error?: string
 }
 
+interface ElectronRuntimeInfo {
+	isPackaged: boolean
+	testMode: boolean
+	origin: string | null
+	platform: string
+	version: string
+}
+
 interface ElectronAPI {
 	isElectron: boolean
 	openNewWindow(sessionId?: string): Promise<{ ok: boolean; sessionId: string }>
 	openTldrFile(): Promise<ElectronOpenTldrResult>
 	saveTldrFile(payload: ElectronSaveTldrPayload): Promise<ElectronSaveTldrResult>
 	writeClipboardText(text: string): Promise<boolean>
+	toggleDevTools(): Promise<{ open: boolean }>
+	getRuntimeInfo(): Promise<ElectronRuntimeInfo>
 }
 
 interface Window {

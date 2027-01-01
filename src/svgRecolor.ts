@@ -25,6 +25,8 @@ export interface SvgRecolorOptions {
 	colorOverrides?: Record<string, string>
 	/** Per-element overrides keyed by `${elementIndex}:${kind}` (e.g. "2:fill") -> new `#RRGGBB` or `'none'` */
 	elementOverrides?: Record<string, string>
+	/** Per-element style overrides keyed by `${elementIndex}` -> `{ opacity?, strokeWidth? }` */
+	elementProps?: Record<string, { opacity?: number; strokeWidth?: number }>
 }
 
 export type SvgPaintKind = 'fill' | 'stroke' | 'stop'
@@ -51,6 +53,20 @@ export interface SvgColorPart {
 	originallyNone?: boolean
 	/** True when the UI should display an independent enable/disable toggle for this part */
 	toggleable?: boolean
+	/** Original SVG tag name (e.g. path, circle, rect, polygon, polyline, line, ellipse) */
+	tagName?: string
+	/** Ancestor <g> hierarchy label (e.g. "#layer1 > .icon") */
+	groupPath?: string
+	/** Effective element stroke-width (px / user units) */
+	strokeWidth?: number
+	/** Effective element opacity (0..1) */
+	opacity?: number
+	/** True when this element was expanded from a `<use href="#...">` reference */
+	viaUse?: boolean
+	/** True when this element was expanded from an embedded `<image href="data:image/svg+xml;...">` */
+	viaImage?: boolean
+	/** True for closed geometric shapes or paths ending with Z/z */
+	isClosed?: boolean
 }
 
 export interface ExtractedSvgParts {
@@ -143,6 +159,419 @@ export function sanitizeSvgElement(root: Element) {
 			}
 		}
 	}
+}
+
+const USE_SKIP_ATTRS = new Set(['href', 'xlink:href', 'x', 'y', 'width', 'height', 'id'])
+const XLINK_NS = 'http://www.w3.org/1999/xlink'
+
+function getHrefAttr(el: Element): string {
+	return (
+		el.getAttribute('href') ??
+		el.getAttribute('xlink:href') ??
+		el.getAttributeNS(XLINK_NS, 'href') ??
+		''
+	).trim()
+}
+
+function getLocalUseTarget(root: Element, refId: string): Element | null {
+	if (!refId) return null
+	for (const el of Array.from(root.querySelectorAll('[id]'))) {
+		if (el.getAttribute('id') === refId) return el
+	}
+	return null
+}
+
+/**
+ * Scope internal IDs and simple `<style>` rules inside an embedded SVG fragment
+ * so inlining multiple tldraw `<image href="data:image/svg+xml,...">` layers into
+ * one document never causes `.cls-1` or `url(#clip0)` collisions.
+ */
+function scopeEmbeddedSvgIdsAndStyles(innerRoot: Element, prefix: string) {
+	// 1. Inline simple CSS rules from inner <style> blocks first so classes never collide
+	for (const styleEl of Array.from(innerRoot.querySelectorAll('style'))) {
+		const rawCss = styleEl.textContent ?? ''
+		const hasAtRule = /@/.test(rawCss.replace(/\/\*[\s\S]*?\*\//g, ''))
+		if (!hasAtRule) {
+			let inlinedAny = false
+			const remaining = transformCssText(rawCss, (selector, decls) => {
+				if (selector.includes(':')) return decls
+				const matched = safeQuerySelectorAll(innerRoot, selector)
+				if (matched.length === 0) return []
+				for (const target of matched) {
+					if (target.closest('mask, clipPath, clippath, filter')) continue
+					for (const decl of decls) {
+						// Do not overwrite an existing inline style on the same element
+						if (!hasInlineStyleProp(target.getAttribute('style'), decl.prop)) {
+							setInlineStyleProperty(target, decl.prop, decl.value)
+						}
+					}
+				}
+				inlinedAny = true
+				return []
+			})
+			if (remaining.replace(/[\s{}]/g, '').length === 0) {
+				styleEl.remove()
+				continue
+			}
+			if (inlinedAny) {
+				styleEl.textContent = remaining
+			}
+		}
+		// Fallback: scope remaining selectors under `[data-img-scope="${prefix}"]` safely (preserving @media nesting)
+		const scopeCssSelectors = (css: string): string =>
+			transformCssText(css, (_selector, decls) => decls)
+		const remainingRaw = styleEl.textContent ?? ''
+		const hasNestedAt = /@/.test(remainingRaw.replace(/\/\*[\s\S]*?\*\//g, ''))
+		if (!hasNestedAt) {
+			styleEl.textContent = scopeCssSelectors(remainingRaw)
+				.split('}')
+				.map((chunk) => {
+					const brace = chunk.indexOf('{')
+					if (brace === -1) return chunk
+					const sel = chunk.slice(0, brace).trim()
+					if (!sel) return chunk
+					const scopedSel = sel
+						.split(',')
+						.map((s) => `[data-img-scope="${prefix}"] ${s.trim()}`)
+						.join(', ')
+					return `${scopedSel} {${chunk.slice(brace + 1)}`
+				})
+				.join('}')
+		}
+	}
+
+	// 2. Rename all local IDs and rewrite url(#id) / href="#id" references
+	const idMap = new Map<string, string>()
+	for (const el of [innerRoot, ...Array.from(innerRoot.querySelectorAll('[id]'))]) {
+		const id = el.getAttribute('id')
+		if (!id) continue
+		const nextId = `${prefix}${id}`
+		idMap.set(id, nextId)
+		el.setAttribute('id', nextId)
+	}
+
+	if (idMap.size === 0) return
+
+	const rewriteRefs = (value: string): string => {
+		let next = value.replace(/url\(\s*(['"]?)#([^'")\s]+)\1\s*\)/g, (full, quote: string, id: string) => {
+			const mapped = idMap.get(id)
+			return mapped ? `url(${quote}#${mapped}${quote})` : full
+		})
+		if (next.startsWith('#')) {
+			const mapped = idMap.get(next.slice(1))
+			if (mapped) next = `#${mapped}`
+		}
+		return next
+	}
+
+	for (const el of [innerRoot, ...Array.from(innerRoot.querySelectorAll('*'))]) {
+		for (const attr of Array.from(el.attributes)) {
+			if (attr.name.toLowerCase() === 'id') continue
+			const rewritten = rewriteRefs(attr.value)
+			if (rewritten !== attr.value) {
+				el.setAttribute(attr.name, rewritten)
+			}
+		}
+	}
+
+	for (const styleEl of Array.from(innerRoot.querySelectorAll('style'))) {
+		const text = styleEl.textContent ?? ''
+		const rewritten = rewriteRefs(text)
+		if (rewritten !== text) {
+			styleEl.textContent = rewritten
+		}
+	}
+}
+
+function parseSvgViewBox(el: Element): { x: number; y: number; w: number; h: number } | null {
+	const vb = el.getAttribute('viewBox')
+	if (vb) {
+		const nums = vb
+			.trim()
+			.split(/[\s,]+/)
+			.map(Number)
+		if (nums.length === 4 && nums.every(Number.isFinite) && nums[2] > 0 && nums[3] > 0) {
+			return { x: nums[0], y: nums[1], w: nums[2], h: nums[3] }
+		}
+	}
+	const w = parseFloat(el.getAttribute('width') ?? '')
+	const h = parseFloat(el.getAttribute('height') ?? '')
+	if (Number.isFinite(w) && w > 0 && Number.isFinite(h) && h > 0) {
+		return { x: 0, y: 0, w, h }
+	}
+	return null
+}
+
+/**
+ * Deterministically inline embedded `<image href="data:image/svg+xml;...">` elements
+ * (such as those emitted by tldraw's `getSvgString()` when grouping imported SVGs and copying).
+ * Preserves position, scaling, transforms, clip-path/mask/filter, and scopes IDs/CSS.
+ */
+export function inlineEmbeddedSvgImages(root: Element, depth = 0): number {
+	if (depth > 6) return 0
+	const doc = root.ownerDocument
+	if (!doc) return 0
+
+	let expanded = 0
+	const images = Array.from(root.querySelectorAll('image'))
+
+	for (let i = 0; i < images.length; i++) {
+		const imgEl = images[i]
+		if (!imgEl.parentElement) continue
+		if (imgEl.closest('defs, symbol, mask, clipPath, clippath, filter')) continue
+
+		const href = getHrefAttr(imgEl)
+		if (!/^data:image\/svg\+xml/i.test(href)) continue
+
+		const decoded = decodeSvgDataUrl(href)
+		if (!decoded) continue
+
+		const innerParsed = parseSvgDocument(decoded)
+		if (!innerParsed) continue
+
+		const innerRoot = innerParsed.root
+		sanitizeSvgElement(innerRoot)
+
+		// Recursively inline any nested SVG images & <use> inside the embedded SVG first
+		inlineEmbeddedSvgImages(innerRoot, depth + 1)
+		inlineLocalUseElements(innerRoot)
+
+		const scopePrefix = `img${depth}_${i}_`
+		scopeEmbeddedSvgIdsAndStyles(innerRoot, scopePrefix)
+
+		const wrapper = doc.createElementNS(SVG_NS, 'g')
+		wrapper.setAttribute('data-via-image', '1')
+		wrapper.setAttribute('data-img-scope', scopePrefix)
+
+		// Compute placement transform from <image x y width height> and inner viewBox
+		const imgX = parseFloat(imgEl.getAttribute('x') ?? '0') || 0
+		const imgY = parseFloat(imgEl.getAttribute('y') ?? '0') || 0
+		const imgW = parseFloat(imgEl.getAttribute('width') ?? '')
+		const imgH = parseFloat(imgEl.getAttribute('height') ?? '')
+		const innerBox = parseSvgViewBox(innerRoot)
+		const par = (imgEl.getAttribute('preserveAspectRatio') ?? 'xMidYMid meet').trim()
+
+		const transforms: string[] = []
+		const existingTransform = imgEl.getAttribute('transform')?.trim()
+		if (existingTransform) transforms.push(existingTransform)
+		if (imgX !== 0 || imgY !== 0) transforms.push(`translate(${imgX} ${imgY})`)
+
+		if (
+			innerBox &&
+			Number.isFinite(imgW) &&
+			imgW > 0 &&
+			Number.isFinite(imgH) &&
+			imgH > 0
+		) {
+			if (par.toLowerCase() === 'none') {
+				const sx = imgW / innerBox.w
+				const sy = imgH / innerBox.h
+				transforms.push(`scale(${sx} ${sy})`)
+				if (innerBox.x !== 0 || innerBox.y !== 0) {
+					transforms.push(`translate(${-innerBox.x} ${-innerBox.y})`)
+				}
+			} else {
+				const scaleX = imgW / innerBox.w
+				const scaleY = imgH / innerBox.h
+				const uniform = par.toLowerCase().includes('slice')
+					? Math.max(scaleX, scaleY)
+					: Math.min(scaleX, scaleY)
+				const dx = (imgW - innerBox.w * uniform) / 2
+				const dy = (imgH - innerBox.h * uniform) / 2
+				if (Math.abs(dx) > 0.001 || Math.abs(dy) > 0.001) {
+					transforms.push(`translate(${round2(dx)} ${round2(dy)})`)
+				}
+				if (Math.abs(uniform - 1) > 0.0001) {
+					transforms.push(`scale(${uniform})`)
+				}
+				if (innerBox.x !== 0 || innerBox.y !== 0) {
+					transforms.push(`translate(${-innerBox.x} ${-innerBox.y})`)
+				}
+			}
+		}
+
+		if (transforms.length > 0) {
+			wrapper.setAttribute('transform', transforms.join(' '))
+		}
+
+		// Copy non-geometry attributes from <image> (opacity, clip-path, mask, filter, style, etc.)
+		for (const attr of Array.from(imgEl.attributes)) {
+			const lower = attr.name.toLowerCase()
+			if (USE_SKIP_ATTRS.has(lower) || lower === 'transform' || lower === 'preserveaspectratio') {
+				continue
+			}
+			wrapper.setAttribute(attr.name, attr.value)
+		}
+
+		// Copy root presentation attributes (fill, stroke, color, stroke-width, etc.) from inner <svg>
+		for (const attr of Array.from(innerRoot.attributes)) {
+			const lower = attr.name.toLowerCase()
+			if (
+				lower === 'xmlns' ||
+				lower === 'xmlns:xlink' ||
+				lower === 'viewbox' ||
+				lower === 'width' ||
+				lower === 'height' ||
+				lower === 'x' ||
+				lower === 'y' ||
+				lower === 'version' ||
+				lower === 'preserveaspectratio' ||
+				lower === 'id'
+			) {
+				continue
+			}
+			if (!wrapper.hasAttribute(attr.name)) {
+				wrapper.setAttribute(attr.name, attr.value)
+			}
+		}
+
+		for (const child of Array.from(innerRoot.children)) {
+			const imported = doc.importNode(child, true) as Element
+			imported.setAttribute('data-via-image', '1')
+			for (const desc of Array.from(imported.querySelectorAll('*'))) {
+				desc.setAttribute('data-via-image', '1')
+			}
+			wrapper.appendChild(imported)
+		}
+
+		imgEl.parentElement.replaceChild(wrapper, imgEl)
+		expanded++
+	}
+
+	return expanded
+}
+
+/**
+ * Deterministically inline local `<use href="#id">` references into `<g>` wrappers
+ * (skipping `<mask>`, `<clipPath>`, `<filter>`, and `<defs>` definitions).
+ * Protects against cycles and excessive nesting depth so element indices stay identical
+ * across `extractSvgColorParts`, `recolorSvgMarkup`, and `renderSvgHighlightPreview`.
+ */
+export function inlineLocalUseElements(root: Element): number {
+	const doc = root.ownerDocument
+	if (!doc) return 0
+	let expanded = 0
+
+	const expandNode = (useEl: Element, depth: number, visited: Set<string>) => {
+		if (depth > 8) return
+		if (!useEl.parentElement) return
+		if (useEl.closest('defs, symbol, mask, clipPath, clippath, filter')) return
+
+		const rawHref = getHrefAttr(useEl)
+		if (!rawHref.startsWith('#')) return
+		const refId = rawHref.slice(1)
+		if (!refId || visited.has(refId)) return
+
+		const target = getLocalUseTarget(root, refId)
+		if (!target) return
+
+		const targetTag = target.tagName.toLowerCase()
+		if (targetTag === 'mask' || targetTag === 'clippath' || targetTag === 'filter') return
+
+		const wrapper = doc.createElementNS(SVG_NS, 'g')
+		wrapper.setAttribute('data-via-use', '1')
+
+		// Preserve transform, x/y offset, and symbol viewBox scaling on wrapper
+		const x = parseFloat(useEl.getAttribute('x') ?? '0')
+		const y = parseFloat(useEl.getAttribute('y') ?? '0')
+		const useW = parseFloat(useEl.getAttribute('width') ?? '')
+		const useH = parseFloat(useEl.getAttribute('height') ?? '')
+		const useTransform = useEl.getAttribute('transform')?.trim() ?? ''
+		const transformParts: string[] = []
+		if (useTransform) transformParts.push(useTransform)
+		if (Number.isFinite(x) && Number.isFinite(y) && (x !== 0 || y !== 0)) {
+			transformParts.push(`translate(${x} ${y})`)
+		}
+		if (targetTag === 'symbol') {
+			const symBox = parseSvgViewBox(target)
+			if (symBox && Number.isFinite(useW) && useW > 0 && Number.isFinite(useH) && useH > 0) {
+				const sx = useW / symBox.w
+				const sy = useH / symBox.h
+				const s = Math.min(sx, sy)
+				if (Math.abs(s - 1) > 0.0001) transformParts.push(`scale(${s})`)
+				if (symBox.x !== 0 || symBox.y !== 0) {
+					transformParts.push(`translate(${-symBox.x} ${-symBox.y})`)
+				}
+			}
+		}
+		if (transformParts.length > 0) {
+			wrapper.setAttribute('transform', transformParts.join(' '))
+		}
+
+		// Copy presentation / style attributes from <use> onto wrapper
+		for (const attr of Array.from(useEl.attributes)) {
+			const lower = attr.name.toLowerCase()
+			if (USE_SKIP_ATTRS.has(lower) || lower === 'transform') continue
+			wrapper.setAttribute(attr.name, attr.value)
+		}
+
+		if (targetTag === 'symbol') {
+			for (const child of Array.from(target.children)) {
+				const clonedChild = child.cloneNode(true) as Element
+				if (clonedChild.removeAttribute) clonedChild.removeAttribute('id')
+				clonedChild.setAttribute('data-via-use', '1')
+				for (const desc of Array.from(clonedChild.querySelectorAll('*'))) {
+					desc.removeAttribute('id')
+					desc.setAttribute('data-via-use', '1')
+				}
+				wrapper.appendChild(clonedChild)
+			}
+		} else {
+			const cloned = target.cloneNode(true) as Element
+			cloned.removeAttribute('id')
+			cloned.setAttribute('data-via-use', '1')
+			for (const desc of Array.from(cloned.querySelectorAll('*'))) {
+				desc.removeAttribute('id')
+				desc.setAttribute('data-via-use', '1')
+			}
+			wrapper.appendChild(cloned)
+		}
+
+		useEl.parentElement.replaceChild(wrapper, useEl)
+		expanded++
+
+		const nextVisited = new Set(visited)
+		nextVisited.add(refId)
+		for (const nestedUse of Array.from(wrapper.querySelectorAll('use'))) {
+			expandNode(nestedUse, depth + 1, nextVisited)
+		}
+	}
+
+	const initialUses = Array.from(root.querySelectorAll('use'))
+	for (const useEl of initialUses) {
+		expandNode(useEl, 0, new Set())
+	}
+
+	return expanded
+}
+
+function getElementGroupPath(el: Element, root: Element): string {
+	const segments: string[] = []
+	let cur = el.parentElement
+	while (cur && cur !== root) {
+		if (cur.tagName.toLowerCase() === 'g') {
+			const id = cur.getAttribute('id')?.trim()
+			const cls = cur.getAttribute('class')?.trim()?.split(/\s+/)[0]
+			if (id) segments.push(`#${id}`)
+			else if (cls) segments.push(`.${cls}`)
+			else if (cur.getAttribute('data-via-image') === '1') segments.push('svg')
+			else if (cur.getAttribute('data-via-use') === '1') segments.push('use')
+			else segments.push('g')
+		}
+		cur = cur.parentElement
+	}
+	return segments.reverse().join(' › ')
+}
+
+function isShapeClosed(el: Element, tag: string): boolean {
+	if (tag === 'circle' || tag === 'ellipse' || tag === 'rect' || tag === 'polygon') {
+		return true
+	}
+	if (tag === 'path') {
+		const d = el.getAttribute('d') ?? ''
+		return /[Zz]/.test(d)
+	}
+	return false
 }
 
 /**
@@ -655,6 +1084,9 @@ export function inspectSvgPaints(svgText: string): SvgPaintInfo {
 	}
 
 	const { root } = parsed
+	sanitizeSvgElement(root)
+	inlineEmbeddedSvgImages(root)
+	inlineLocalUseElements(root)
 	let hasFill = false
 	let hasStroke = false
 	let detectedFill: string | null = null
@@ -836,12 +1268,17 @@ export function extractSvgColorParts(
 
 	const { root } = parsed
 	sanitizeSvgElement(root)
+	inlineEmbeddedSvgImages(root)
+	inlineLocalUseElements(root)
 
 	const rootColorHex = normalizeColorToHex(root.getAttribute('color')) ?? '#000000'
 	const cssFillByEl = new WeakMap<Element, string>()
 	const cssStrokeByEl = new WeakMap<Element, string>()
+	const cssStrokeWidthByEl = new WeakMap<Element, number>()
+	const cssOpacityByEl = new WeakMap<Element, number>()
 	const colorOverrides = currentStyle.colorOverrides ?? {}
 	const elementOverrides = currentStyle.elementOverrides ?? {}
+	const elementPropsOverrides = currentStyle.elementProps ?? {}
 
 	// Map `<style>` rules to matched elements
 	for (const styleEl of Array.from(root.querySelectorAll('style'))) {
@@ -852,6 +1289,16 @@ export function extractSvgColorParts(
 					for (const el of matched) cssFillByEl.set(el, decl.value)
 				} else if (decl.prop === 'stroke') {
 					for (const el of matched) cssStrokeByEl.set(el, decl.value)
+				} else if (decl.prop === 'stroke-width') {
+					const num = parseFloat(decl.value)
+					if (Number.isFinite(num) && num >= 0) {
+						for (const el of matched) cssStrokeWidthByEl.set(el, num)
+					}
+				} else if (decl.prop === 'opacity') {
+					const num = parseFloat(decl.value)
+					if (Number.isFinite(num)) {
+						for (const el of matched) cssOpacityByEl.set(el, clamp01(num))
+					}
 				}
 			}
 			return decls
@@ -873,6 +1320,34 @@ export function extractSvgColorParts(
 			const attrVal = cur.getAttribute(prop)
 			if (attrVal && !isInheritLike(attrVal)) return attrVal
 
+			if (cur === root) break
+			cur = cur.parentElement
+		}
+		return null
+	}
+
+	const getEffectiveNumeric = (el: Element, prop: 'stroke-width' | 'opacity'): number | null => {
+		let cur: Element | null = el
+		while (cur) {
+			const inlineStyle = cur.getAttribute('style')
+			if (inlineStyle) {
+				const decls = parseDeclarations(inlineStyle)
+				const found = decls.filter((d) => d.prop === prop).pop()
+				if (found && !isInheritLike(found.value)) {
+					const num = parseFloat(found.value)
+					if (Number.isFinite(num)) return prop === 'opacity' ? clamp01(num) : num
+				}
+			}
+			const cssVal = prop === 'stroke-width' ? cssStrokeWidthByEl.get(cur) : cssOpacityByEl.get(cur)
+			if (cssVal !== undefined) return cssVal
+
+			const attrVal = cur.getAttribute(prop)
+			if (attrVal && !isInheritLike(attrVal)) {
+				const num = parseFloat(attrVal)
+				if (Number.isFinite(num)) return prop === 'opacity' ? clamp01(num) : num
+			}
+
+			if (prop === 'opacity') break // opacity doesn't inherit as a scalar property value
 			if (cur === root) break
 			cur = cur.parentElement
 		}
@@ -924,6 +1399,18 @@ export function extractSvgColorParts(
 		const el = allElements[idx]
 		if (isInsideExcludedDefinition(el)) continue
 		const tag = el.tagName.toLowerCase()
+		const elPropOverride = elementPropsOverrides[String(idx)]
+		const viaUse = el.getAttribute('data-via-use') === '1'
+		const viaImage = el.getAttribute('data-via-image') === '1'
+		const groupPath = getElementGroupPath(el, root)
+		const baseOpacity = elPropOverride?.opacity ?? getEffectiveNumeric(el, 'opacity') ?? 1
+		const baseStrokeWidth =
+			elPropOverride?.strokeWidth ??
+			currentStyle.strokeWidth ??
+			getEffectiveNumeric(el, 'stroke-width') ??
+			1
+		const hasPropOverride =
+			elPropOverride?.opacity !== undefined || elPropOverride?.strokeWidth !== undefined
 
 		if (tag === 'stop') {
 			const inlineDecls = el.getAttribute('style') ? parseDeclarations(el.getAttribute('style')!) : []
@@ -954,6 +1441,10 @@ export function extractSvgColorParts(
 				count: 1,
 				elementIndices: [idx],
 				modified: currentHex !== origHex,
+				tagName: 'stop',
+				groupPath,
+				viaUse,
+				viaImage,
 			})
 			continue
 		}
@@ -965,6 +1456,7 @@ export function extractSvgColorParts(
 
 		const ordinal = (tagCounts.get(tag) ?? 0) + 1
 		tagCounts.set(tag, ordinal)
+		const closed = isShapeClosed(el, tag)
 
 		if (FILLABLE_TAGS.has(tag)) {
 			const effFill = getEffectiveOriginal(el, 'fill')
@@ -1000,10 +1492,17 @@ export function extractSvgColorParts(
 					label: getFriendlyElementLabel(el, tag, ordinal, 'fill'),
 					count: 1,
 					elementIndices: [idx],
-					modified: !enabled || currentHex !== origHex,
+					modified: !enabled || currentHex !== origHex || hasPropOverride,
 					enabled,
 					originallyNone: false,
 					toggleable: true,
+					tagName: tag,
+					groupPath,
+					opacity: round2(baseOpacity),
+					strokeWidth: round2(baseStrokeWidth),
+					viaUse,
+				viaImage,
+					isClosed: closed,
 				})
 			} else {
 				const elOverrideHex =
@@ -1026,10 +1525,17 @@ export function extractSvgColorParts(
 					label: getFriendlyElementLabel(el, tag, ordinal, 'fill'),
 					count: 1,
 					elementIndices: [idx],
-					modified: enabled,
+					modified: enabled || hasPropOverride,
 					enabled,
 					originallyNone: true,
 					toggleable: true,
+					tagName: tag,
+					groupPath,
+					opacity: round2(baseOpacity),
+					strokeWidth: round2(baseStrokeWidth),
+					viaUse,
+				viaImage,
+					isClosed: closed,
 				})
 			}
 		}
@@ -1067,10 +1573,17 @@ export function extractSvgColorParts(
 					label: getFriendlyElementLabel(el, tag, ordinal, 'stroke'),
 					count: 1,
 					elementIndices: [idx],
-					modified: !enabled || currentHex !== origHex,
+					modified: !enabled || currentHex !== origHex || hasPropOverride,
 					enabled,
 					originallyNone: false,
 					toggleable: true,
+					tagName: tag,
+					groupPath,
+					opacity: round2(baseOpacity),
+					strokeWidth: round2(baseStrokeWidth),
+					viaUse,
+				viaImage,
+					isClosed: closed,
 				})
 			} else {
 				const elOverrideHex =
@@ -1088,10 +1601,17 @@ export function extractSvgColorParts(
 					label: getFriendlyElementLabel(el, tag, ordinal, 'stroke'),
 					count: 1,
 					elementIndices: [idx],
-					modified: enabled,
+					modified: enabled || hasPropOverride,
 					enabled,
 					originallyNone: true,
 					toggleable: true,
+					tagName: tag,
+					groupPath,
+					opacity: round2(baseOpacity),
+					strokeWidth: round2(baseStrokeWidth),
+					viaUse,
+				viaImage,
+					isClosed: closed,
 				})
 			}
 		}
@@ -1157,10 +1677,13 @@ export function recolorSvgMarkup(originalSvg: string, options: SvgRecolorOptions
 
 	const { root } = parsed
 	sanitizeSvgElement(root)
+	inlineEmbeddedSvgImages(root)
+	inlineLocalUseElements(root)
 
 	const rootColorHex = normalizeColorToHex(root.getAttribute('color')) ?? '#000000'
 	const colorOverrides = options.colorOverrides ?? {}
 	const elementOverrides = options.elementOverrides ?? {}
+	const elementPropsOverrides = options.elementProps ?? {}
 	const hasAnyColorOverride = Object.keys(colorOverrides).length > 0
 	const hasAnyElementOverride = Object.keys(elementOverrides).length > 0
 
@@ -1207,6 +1730,8 @@ export function recolorSvgMarkup(originalSvg: string, options: SvgRecolorOptions
 	const hasCssStrokeRule = new WeakSet<Element>()
 	const hasCssFillOpacityRule = new WeakSet<Element>()
 	const hasCssStrokeOpacityRule = new WeakSet<Element>()
+	const hasCssOpacityRule = new WeakSet<Element>()
+	const hasCssStrokeWidthRule = new WeakSet<Element>()
 	const cssFillIsNone = new WeakSet<Element>()
 	const cssStrokeIsNone = new WeakSet<Element>()
 	const cssFillOriginal = new WeakMap<Element, string>()
@@ -1267,6 +1792,20 @@ export function recolorSvgMarkup(originalSvg: string, options: SvgRecolorOptions
 				if (decl.prop === 'stroke-opacity') {
 					for (const el of matched) hasCssStrokeOpacityRule.add(el)
 					if (options.strokeOpacity !== undefined) {
+						return { prop: decl.prop, value: decl.value, important: false }
+					}
+					return decl
+				}
+				if (decl.prop === 'opacity') {
+					for (const el of matched) hasCssOpacityRule.add(el)
+					if (matched.some((el) => elementPropsOverrides[String(elementIndexMap.get(el))]?.opacity !== undefined)) {
+						return { prop: decl.prop, value: decl.value, important: false }
+					}
+					return decl
+				}
+				if (decl.prop === 'stroke-width') {
+					for (const el of matched) hasCssStrokeWidthRule.add(el)
+					if (matched.some((el) => elementPropsOverrides[String(elementIndexMap.get(el))]?.strokeWidth !== undefined)) {
 						return { prop: decl.prop, value: decl.value, important: false }
 					}
 					return decl
@@ -1560,7 +2099,11 @@ export function recolorSvgMarkup(originalSvg: string, options: SvgRecolorOptions
 					}
 				}
 				if (options.strokeWidth !== undefined) {
-					el.setAttribute('stroke-width', String(round2(options.strokeWidth)))
+					const swVal = String(round2(options.strokeWidth))
+					el.setAttribute('stroke-width', swVal)
+					if (hasCssStrokeWidthRule.has(el) || hasInlineStyleProp(inlineStyleRaw, 'stroke-width')) {
+						setInlineStyleProperty(el, 'stroke-width', swVal)
+					}
 				}
 				if (options.strokeLinecap !== undefined) {
 					el.setAttribute('stroke-linecap', options.strokeLinecap)
@@ -1577,13 +2120,36 @@ export function recolorSvgMarkup(originalSvg: string, options: SvgRecolorOptions
 					}
 				}
 				if (options.strokeWidth !== undefined) {
-					el.setAttribute('stroke-width', String(round2(options.strokeWidth)))
+					const swVal = String(round2(options.strokeWidth))
+					el.setAttribute('stroke-width', swVal)
+					if (hasCssStrokeWidthRule.has(el) || hasInlineStyleProp(inlineStyleRaw, 'stroke-width')) {
+						setInlineStyleProperty(el, 'stroke-width', swVal)
+					}
 				}
 				if (options.strokeLinecap !== undefined) {
 					el.setAttribute('stroke-linecap', options.strokeLinecap)
 				}
 				if (options.strokeLinejoin !== undefined) {
 					el.setAttribute('stroke-linejoin', options.strokeLinejoin)
+				}
+			}
+
+			// Apply direct per-element opacity / stroke-width overrides
+			const elPropOverride = elIndex !== undefined ? elementPropsOverrides[String(elIndex)] : undefined
+			if (elPropOverride) {
+				if (elPropOverride.opacity !== undefined) {
+					const opVal = String(round2(clamp01(elPropOverride.opacity)))
+					el.setAttribute('opacity', opVal)
+					if (hasCssOpacityRule.has(el) || hasInlineStyleProp(inlineStyleRaw, 'opacity')) {
+						setInlineStyleProperty(el, 'opacity', opVal)
+					}
+				}
+				if (elPropOverride.strokeWidth !== undefined && STROKABLE_TAGS.has(tag)) {
+					const swVal = String(round2(Math.max(0.25, elPropOverride.strokeWidth)))
+					el.setAttribute('stroke-width', swVal)
+					if (hasCssStrokeWidthRule.has(el) || hasInlineStyleProp(inlineStyleRaw, 'stroke-width')) {
+						setInlineStyleProperty(el, 'stroke-width', swVal)
+					}
 				}
 			}
 
@@ -1647,6 +2213,8 @@ export async function applyRecolorToSvgImageShapes(
 		reset?: boolean
 		removeColorKey?: string
 		removeElementKey?: string
+		removeElementKeys?: string[]
+		removeElementPropsKey?: string
 		clearChannelOverrides?: 'fill' | 'stroke'
 	}
 ) {
@@ -1696,9 +2264,23 @@ export async function applyRecolorToSvgImageShapes(
 				...(prevStyle.elementOverrides ?? {}),
 				...(patch.elementOverrides ?? {}),
 			}
+			const nextElementProps: Record<string, { opacity?: number; strokeWidth?: number }> = {
+				...(prevStyle.elementProps ?? {}),
+			}
+			if (patch.elementProps) {
+				for (const [k, val] of Object.entries(patch.elementProps)) {
+					nextElementProps[k] = { ...(nextElementProps[k] ?? {}), ...val }
+				}
+			}
 
 			if (opts?.removeColorKey) delete nextColorOverrides[opts.removeColorKey]
 			if (opts?.removeElementKey) delete nextElementOverrides[opts.removeElementKey]
+			if (opts?.removeElementKeys) {
+				for (const k of opts.removeElementKeys) {
+					delete nextElementOverrides[k]
+				}
+			}
+			if (opts?.removeElementPropsKey) delete nextElementProps[opts.removeElementPropsKey]
 
 			if (opts?.clearChannelOverrides) {
 				const ch = opts.clearChannelOverrides
@@ -1727,6 +2309,11 @@ export async function applyRecolorToSvgImageShapes(
 				nextStyle.elementOverrides = nextElementOverrides
 			} else {
 				delete nextStyle.elementOverrides
+			}
+			if (Object.keys(nextElementProps).length > 0) {
+				nextStyle.elementProps = nextElementProps
+			} else {
+				delete nextStyle.elementProps
 			}
 		}
 

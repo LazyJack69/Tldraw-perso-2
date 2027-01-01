@@ -45,6 +45,10 @@ import { CustomPageMenu } from './CustomPageMenu'
 import { CustomStylePanel } from './CustomStylePanel'
 import { CustomToolbar } from './CustomToolbar'
 import { IconContextMenu } from './iconLibrary'
+import { PaintBucketTool } from './paintBucket'
+import { type PendingSvgImport, SvgImportModal } from './SvgImportModal'
+import { TestModeConsole } from './TestModeConsole'
+import { isTestModeFlagActive, logDiagnostic } from './debugLogger'
 import { exportVectorSvg } from './svgExport'
 import { importSvgText, isSvgMarkup } from './svgImport'
 import { cacheOriginalSvg, encodeSvgDataUrl, ensureSvgXmlns, sanitizeSvgElement } from './svgRecolor'
@@ -52,7 +56,16 @@ import { PenTool, VECTOR_PATH_TYPE, VectorPathShapeUtil, penStyle } from './vect
 
 // Définis en dehors du composant pour ne pas être recréés à chaque affichage
 const shapeUtils = [VectorPathShapeUtil]
-const tools = [PenTool, StabiloTool, HighlighterTool, ClassicBrushTool, QuillTool, ArrowTool, StampTool]
+const tools = [
+	PenTool,
+	StabiloTool,
+	HighlighterTool,
+	ClassicBrushTool,
+	QuillTool,
+	ArrowTool,
+	StampTool,
+	PaintBucketTool,
+]
 
 const AUTOSAVE_STORAGE_KEY = 'tldraw_perso_autosave_state'
 const SAVED_FILE_STORAGE_PREFIX = 'tldraw_perso_saved_file:'
@@ -460,8 +473,9 @@ function ThemeSubmenu() {
 	)
 }
 
-// Groupe Préférences avec sous-menu Thème positionné sous Mode débogage
-function CustomPreferencesGroup() {
+// Groupe Préférences avec sous-menu Thème et bascule Mode test (Console)
+function CustomPreferencesGroup(props: { testMode: boolean; onToggleTestMode(): void }) {
+	const { testMode, onToggleTestMode } = props
 	return (
 		<TldrawUiMenuGroup id="preferences">
 			<TldrawUiMenuSubmenu id="preferences" label="menu.preferences">
@@ -475,6 +489,14 @@ function CustomPreferencesGroup() {
 					<ToggleDynamicSizeModeItem />
 					<TogglePasteAtCursorItem />
 					<ToggleDebugModeItem />
+					<TldrawUiMenuCheckboxItem
+						id="toggle-test-mode"
+						label="menu.test-mode"
+						kbd="ctrl+shift+d,cmd+shift+d"
+						checked={testMode}
+						readonlyOk
+						onSelect={onToggleTestMode}
+					/>
 				</TldrawUiMenuGroup>
 				<TldrawUiMenuGroup id="theme-group">
 					<ThemeSubmenu />
@@ -567,7 +589,99 @@ function App() {
 	const [isSaveAsOpen, setIsSaveAsOpen] = useState(false)
 	const [saveAsModalName, setSaveAsModalName] = useState('dessin')
 	const [licenseBlocked, setLicenseBlocked] = useState(false)
+	const [testMode, setTestMode] = useState<boolean>(() => isTestModeFlagActive())
+	const [pendingSvgQueue, setPendingSvgQueue] = useState<PendingSvgImport[]>([])
+	const svgQueueIdRef = useRef(1)
 	const tldrawLicenseKey = (import.meta.env.VITE_TLDRAW_LICENSE_KEY as string | undefined)?.trim() || undefined
+
+	const enqueueSvgImport = useCallback(
+		(entry: Omit<PendingSvgImport, 'id'>) => {
+			const id = `svg-${svgQueueIdRef.current++}`
+			setPendingSvgQueue((prev) => [...prev, { ...entry, id }])
+			logDiagnostic(
+				'svg',
+				'event',
+				`Import SVG en attente (${entry.source}) : ${entry.name}`,
+				`${entry.rawSvg.length} chars`
+			)
+		},
+		[]
+	)
+	const enqueueSvgImportRef = useRef(enqueueSvgImport)
+	enqueueSvgImportRef.current = enqueueSvgImport
+
+	const toggleTestMode = useCallback(() => {
+		setTestMode((prev) => {
+			const next = !prev
+			logDiagnostic('system', 'event', next ? 'Mode test activé' : 'Mode test désactivé')
+			return next
+		})
+	}, [])
+
+	const handleConfirmSvgImport = useCallback(
+		async (item: PendingSvgImport, svgText: string, mode: 'cleaned' | 'raw') => {
+			setPendingSvgQueue((prev) => prev.filter((q) => q.id !== item.id))
+			const editor = editorRef.current
+			if (!editor) return
+			const normalized = ensureSvgXmlns(svgText)
+			const modeLabel = mode === 'cleaned' ? 'nettoyé' : 'original'
+			try {
+				const parsed = new DOMParser().parseFromString(normalized, 'image/svg+xml')
+				const root = parsed.documentElement
+				const valid = !parsed.querySelector('parsererror') && root?.tagName.toLowerCase() === 'svg'
+				if (valid) {
+					if (!hasComplexSvgElements(normalized) && item.source !== 'file') {
+						try {
+							const result = importSvgText(editor, normalized, { point: item.point })
+							if (result.count > 0) {
+								logDiagnostic('svg', 'info', `SVG importé (${modeLabel}, vectoriel) : ${item.name}`, `${result.count} tracé(s)`)
+								setNotice(`${item.name} (${modeLabel}) : ${result.count} tracé(s) importé(s)`)
+								return
+							}
+						} catch {
+							// Repli vers une forme image SVG recolorable
+						}
+					}
+					if (item.source === 'file' && !hasComplexSvgElements(normalized)) {
+						try {
+							const result = importSvgText(editor, normalized, { point: item.point })
+							if (result.count > 0) {
+								let message = `${item.name} (${modeLabel}) : ${result.count} tracé(s) importé(s)`
+								if (result.ignored.length > 0) message += ` (ignoré : ${result.ignored.join(', ')})`
+								logDiagnostic('svg', 'info', message)
+								setNotice(message)
+								return
+							}
+						} catch {
+							// Repli vers une forme image SVG recolorable
+						}
+					}
+					if (createEditableSvgImageShape(editor, normalized, { point: item.point, name: item.name })) {
+						logDiagnostic('svg', 'info', `SVG importé (${modeLabel}, modifiable) : ${item.name}`)
+						setNotice(`${item.name} (${modeLabel}) : importé comme SVG modifiable`)
+						return
+					}
+				}
+				await pasteSvgText(editor, normalized, item.point, item.name)
+				logDiagnostic('svg', 'warn', `SVG importé via repli tldraw (${modeLabel}) : ${item.name}`)
+			} catch (err) {
+				logDiagnostic('svg', 'error', `Échec import SVG (${item.name})`, err)
+				setNotice(`${item.name} : import impossible`)
+			}
+		},
+		[]
+	)
+
+	const handleCancelSvgImport = useCallback((item: PendingSvgImport) => {
+		setPendingSvgQueue((prev) => prev.filter((q) => q.id !== item.id))
+		logDiagnostic('svg', 'info', `Import SVG annulé : ${item.name}`)
+	}, [])
+
+	const handleCopyLogs = useCallback((text: string) => {
+		void writeTextToClipboard(text).then(({ ok }) => {
+			setNotice(ok ? 'Logs copiés dans le presse-papier.' : 'Impossible de copier les logs.')
+		})
+	}, [])
 
 	// Identifiant unique de session pour isoler chaque fenêtre (autosave, fichier actif, localStorage)
 	const [windowSessionId] = useState<string>(() => getCurrentWindowSessionId())
@@ -689,14 +803,17 @@ function App() {
 					if (ok) {
 						clipboardWriteFailedRef.current = false
 						lastCopiedSvgRef.current = null
+						logDiagnostic('clipboard', 'event', 'SVG copié dans le presse-papier', `${text.length} chars`)
 						setNotice('SVG copié dans le presse-papier !')
 					} else {
 						clipboardWriteFailedRef.current = true
 						lastCopiedSvgRef.current = text
+						logDiagnostic('clipboard', 'warn', 'Échec de copie SVG dans le presse-papier')
 						setNotice('Impossible de copier le SVG.')
 					}
 				},
-				() => {
+				(err) => {
+					logDiagnostic('clipboard', 'error', 'Erreur presse-papier lors de la copie SVG', err)
 					setNotice('Impossible de copier le SVG.')
 				}
 			)
@@ -737,36 +854,17 @@ function App() {
 		const files = Array.from(fileList)
 		const messages: string[] = []
 
-		// Les SVG deviennent des tracés modifiables ou des images SVG recolorables, centrés dans la vue
+		// Les SVG passent par l'inspecteur (Nettoyer et importer / Importer tel quel)
 		for (const file of files.filter(isSvg)) {
 			try {
-				const svgText = ensureSvgXmlns(await file.text())
-				if (hasComplexSvgElements(svgText)) {
-					if (createEditableSvgImageShape(editor, svgText, { name: file.name })) {
-						messages.push(`${file.name} : importé comme SVG modifiable`)
-						continue
-					}
-				}
-				const result = importSvgText(editor, svgText)
-				if (result.count > 0) {
-					let message = `${file.name} : ${result.count} tracé(s) importé(s)`
-					if (result.ignored.length > 0) message += ` (ignoré : ${result.ignored.join(', ')})`
-					messages.push(message)
-				} else if (createEditableSvgImageShape(editor, svgText, { name: file.name })) {
-					messages.push(`${file.name} : importé comme SVG modifiable`)
-				} else {
-					messages.push(`${file.name} : aucun tracé détecté`)
-				}
+				const rawSvg = await file.text()
+				enqueueSvgImportRef.current({
+					name: file.name,
+					source: 'file',
+					rawSvg,
+				})
 			} catch (error) {
-				try {
-					const fallbackText = ensureSvgXmlns(await file.text())
-					if (createEditableSvgImageShape(editor, fallbackText, { name: file.name })) {
-						messages.push(`${file.name} : importé comme SVG modifiable`)
-						continue
-					}
-				} catch {
-					// ignore fallback read failure
-				}
+				logDiagnostic('svg', 'error', `Lecture impossible : ${file.name}`, error)
 				messages.push(`${file.name} : ${error instanceof Error ? error.message : 'import impossible'}`)
 			}
 		}
@@ -816,7 +914,10 @@ function App() {
 	const handleNewWindow = useCallback(() => {
 		const electronApi = window.electronAPI
 		if (electronApi?.openNewWindow) {
-			void electronApi.openNewWindow(createWindowSessionId()).catch(() => {
+			const sid = createWindowSessionId()
+			logDiagnostic('ipc', 'event', 'window:open-new', sid)
+			void electronApi.openNewWindow(sid).catch((err) => {
+				logDiagnostic('ipc', 'error', 'Échec window:open-new', err)
 				setNotice("Impossible d'ouvrir une nouvelle fenêtre.")
 			})
 			return
@@ -849,8 +950,12 @@ function App() {
 						content: json,
 						forceSaveAs,
 					})
-					if (result.canceled) return
+					if (result.canceled) {
+						logDiagnostic('ipc', 'info', 'file:save-tldr annulé')
+						return
+					}
 					if (result.error) {
+						logDiagnostic('ipc', 'error', 'Erreur file:save-tldr', result.error)
 						throw new Error(result.error)
 					}
 					if (result.filePath && result.fileName) {
@@ -860,6 +965,7 @@ function App() {
 						hasSavedFileRef.current = true
 						setSavedFileName(result.fileName)
 						persistSavedSnapshot(json, result.fileName)
+						logDiagnostic('ipc', 'event', `file:save-tldr ok : ${result.fileName}`, result.filePath)
 						triggerSavedFeedback()
 					}
 					return
@@ -983,6 +1089,13 @@ function App() {
 				return
 			}
 
+			if (isCtrlOrCmd && e.shiftKey && e.key.toLowerCase() === 'd') {
+				e.preventDefault()
+				e.stopPropagation()
+				toggleTestMode()
+				return
+			}
+
 			if (e.altKey && e.shiftKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === 'n') {
 				const target = e.target as HTMLElement | null
 				if (
@@ -1002,7 +1115,7 @@ function App() {
 
 		window.addEventListener('keydown', handleGlobalShortcuts, { capture: true })
 		return () => window.removeEventListener('keydown', handleGlobalShortcuts, { capture: true })
-	}, [handleSave, handleSaveAs, handleNewWindow])
+	}, [handleSave, handleSaveAs, handleNewWindow, toggleTestMode])
 
 	// « Ouvrir » : charge un fichier .tldr en conservant son chemin Electron ou son FileSystemFileHandle
 	const loadTldrFile = useCallback(
@@ -1064,11 +1177,16 @@ function App() {
 		const electronApi = window.electronAPI
 		if (electronApi?.openTldrFile) {
 			const result = await electronApi.openTldrFile()
-			if (result.canceled) return
+			if (result.canceled) {
+				logDiagnostic('ipc', 'info', 'file:open-tldr annulé')
+				return
+			}
 			if (result.error || !result.content || !result.fileName) {
+				logDiagnostic('ipc', 'error', 'Erreur file:open-tldr', result.error)
 				setNotice(result.error ? `Impossible d'ouvrir le fichier : ${result.error}` : "Impossible d'ouvrir le fichier.")
 				return
 			}
+			logDiagnostic('ipc', 'event', `file:open-tldr ok : ${result.fileName}`, result.filePath)
 			const file = new File([result.content], result.fileName, {
 				type: 'application/vnd.tldraw+json',
 			})
@@ -1280,6 +1398,15 @@ function App() {
 							editor.setCurrentTool('stabilo')
 						},
 					},
+					'paint-bucket': {
+						id: 'paint-bucket',
+						icon: 'tool-fill',
+						label: 'Seau de peinture',
+						kbd: 'g',
+						onSelect() {
+							editor.setCurrentTool('paint-bucket')
+						},
+					},
 				}
 			},
 			translations: {
@@ -1304,6 +1431,8 @@ function App() {
 					'tool.classic-brush': 'Pinceau',
 					'tool.quill': 'Plume',
 					'tool.vector-arrow': 'Flèche',
+					'tool.paint-bucket': 'Seau de peinture',
+					'menu.test-mode': 'Mode test (Console)',
 					'menu.theme': 'Thème',
 					'theme.light': 'Clair',
 					'theme.dark': 'Sombre',
@@ -1330,6 +1459,8 @@ function App() {
 					'tool.classic-brush': 'Brush',
 					'tool.quill': 'Quill',
 					'tool.vector-arrow': 'Arrow',
+					'tool.paint-bucket': 'Paint Bucket',
+					'menu.test-mode': 'Test Mode (Console)',
 					'menu.theme': 'Thème',
 					'theme.light': 'Clair',
 					'theme.dark': 'Sombre',
@@ -1365,10 +1496,10 @@ function App() {
 					<ExportFileContentSubMenu />
 					<ExtrasGroup />
 				</TldrawUiMenuGroup>
-				<CustomPreferencesGroup />
+				<CustomPreferencesGroup testMode={testMode} onToggleTestMode={toggleTestMode} />
 			</DefaultMainMenu>
 		)
-	}, [handleNew, handleNewWindow, triggerOpenFile, handleSave, handleSaveAs])
+	}, [handleNew, handleNewWindow, triggerOpenFile, handleSave, handleSaveAs, testMode, toggleTestMode])
 
 	// Configuration des composants : Toolbar personnalisée avec outils groupés, Panneau de style et Menu des pages
 	const components: TLComponents = useMemo(
@@ -1398,13 +1529,18 @@ function App() {
 		() => ({
 			onClipboardPasteRaw(info: TLClipboardPasteRawInfo) {
 				if (info.source !== 'native-event') return
-				const { editor, clipboardData, point } = info
+				const { clipboardData, point } = info
 				const html = clipboardData?.getData('text/html') ?? ''
 				if (html.includes('data-tldraw')) return
 
 				const plain = clipboardData?.getData('text/plain') ?? ''
 				if (isSvgMarkup(plain)) {
-					void pasteSvgText(editor, plain, point)
+					enqueueSvgImportRef.current({
+						name: 'SVG collé',
+						source: 'paste',
+						rawSvg: plain,
+						point,
+					})
 					return false
 				}
 
@@ -1412,9 +1548,14 @@ function App() {
 				if (svgFiles.length > 0) {
 					void Promise.all(
 						svgFiles.map(async (f) => ({ name: f.name, text: await f.text() }))
-					).then(async (items) => {
+					).then((items) => {
 						for (const item of items) {
-							await pasteSvgText(editor, item.text, point, item.name)
+							enqueueSvgImportRef.current({
+								name: item.name,
+								source: 'paste',
+								rawSvg: item.text,
+								point,
+							})
 						}
 					})
 					return false
@@ -1426,7 +1567,12 @@ function App() {
 					(clipboardData?.files?.length ?? 0) > 0 ||
 					(clipboardData?.items?.length ?? 0) > 0
 				if (!hasAnyClipboardData && clipboardWriteFailedRef.current && lastCopiedSvgRef.current) {
-					void pasteSvgText(editor, lastCopiedSvgRef.current, point)
+					enqueueSvgImportRef.current({
+						name: 'SVG copié',
+						source: 'paste',
+						rawSvg: lastCopiedSvgRef.current,
+						point,
+					})
 					return false
 				}
 			},
@@ -1435,7 +1581,26 @@ function App() {
 	)
 
 	return (
-		<div ref={rootContainerRef} style={{ position: 'fixed', inset: 0 }}>
+		<div
+			ref={rootContainerRef}
+			style={{
+				position: 'fixed',
+				inset: 0,
+				display: 'flex',
+				flexDirection: 'row',
+				overflow: 'hidden',
+			}}
+		>
+			{testMode && (
+				<TestModeConsole
+					onClose={() => {
+						setTestMode(false)
+						logDiagnostic('system', 'event', 'Console Test Mode fermée')
+					}}
+					onCopyLogs={handleCopyLogs}
+				/>
+			)}
+			<div style={{ position: 'relative', flex: 1, minWidth: 0, height: '100%' }}>
 			<Tldraw
 				licenseKey={tldrawLicenseKey}
 				snapshot={initialSnapshot}
@@ -1448,7 +1613,7 @@ function App() {
 				onMount={(editor) => {
 					editorRef.current = editor
 
-					// Import vectoriel ou SVG recolorable (via Ctrl+V, menu contextuel Coller ou glisser-déposer)
+					// Import vectoriel ou SVG recolorable via inspecteur (Ctrl+V, menu contextuel Coller ou glisser-déposer)
 					const prevFilesHandler = (
 						editor as unknown as {
 							externalContentHandlers?: {
@@ -1461,7 +1626,12 @@ function App() {
 						const svgFiles = files.filter(isSvg)
 						const otherFiles = files.filter((f) => !isSvg(f))
 						for (const file of svgFiles) {
-							await pasteSvgText(editor, await file.text(), point, file.name)
+							enqueueSvgImportRef.current({
+								name: file.name,
+								source: 'drop',
+								rawSvg: await file.text(),
+								point,
+							})
 						}
 						if (otherFiles.length > 0 && prevFilesHandler) {
 							const converted = await Promise.all(otherFiles.map(toSupportedFile))
@@ -1469,11 +1639,21 @@ function App() {
 						}
 					})
 					editor.registerExternalContentHandler('svg-text', async ({ point, text }) => {
-						await pasteSvgText(editor, text, point)
+						enqueueSvgImportRef.current({
+							name: 'SVG collé',
+							source: 'paste',
+							rawSvg: text,
+							point,
+						})
 					})
 					editor.registerExternalContentHandler('text', async ({ point, text, html }) => {
 						if (isSvgMarkup(text)) {
-							await pasteSvgText(editor, text, point)
+							enqueueSvgImportRef.current({
+								name: 'SVG collé',
+								source: 'paste',
+								rawSvg: text,
+								point,
+							})
 							return
 						}
 						await defaultHandleExternalTextContent(editor, { point, text, html })
@@ -1782,6 +1962,17 @@ function App() {
 						</div>
 					</div>
 				</div>
+			)}
+			</div>
+			{pendingSvgQueue.length > 0 && (
+				<SvgImportModal
+					item={pendingSvgQueue[0]}
+					queueRemaining={pendingSvgQueue.length - 1}
+					onConfirm={(svgText, mode) => {
+						void handleConfirmSvgImport(pendingSvgQueue[0], svgText, mode)
+					}}
+					onCancel={() => handleCancelSvgImport(pendingSvgQueue[0])}
+				/>
 			)}
 		</div>
 	)
